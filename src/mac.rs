@@ -1059,6 +1059,77 @@ pub fn sees_sky(px: &Pixels) -> Option<f32> {
     })
 }
 
+/// A face: its box as fractions of the picture (left, top, right, bottom), and for each eye the box and how open it is
+/// (height against width).
+pub struct Face {
+    pub area: [f32; 4],
+    pub sure: f32,
+    pub eyes: Vec<([f32; 4], f32)>,
+}
+
+/// Faces in the picture; `None` when the system can't look for them.
+pub fn faces(px: &Pixels) -> Option<Vec<Face>> {
+    use objc2::msg_send;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Spot {
+        x: f64,
+        y: f64,
+    }
+    let [w, h] = px.size.map(|n| n as f32);
+    seen(px, c"VNDetectFaceLandmarksRequest", |results, _| {
+        let mut out = Vec::new();
+        // SAFETY: an array of face observations; the points are read before the results are released.
+        unsafe {
+            let n: usize = msg_send![results, count];
+            for i in 0..n.min(60) {
+                let one: *mut AnyObject = msg_send![results, objectAtIndex: i];
+                let sure: f32 = msg_send![one, confidence];
+                let b: CGRect = msg_send![one, boundingBox];
+                let b = [b.x as f32, 1.0 - (b.y + b.h) as f32, (b.x + b.w) as f32, 1.0 - b.y as f32];
+                let marks: *mut AnyObject = msg_send![one, landmarks];
+                let mut eyes = Vec::new();
+                if !marks.is_null() {
+                    for left in [true, false] {
+                        let part: *mut AnyObject = if left { msg_send![marks, leftEye] } else { msg_send![marks, rightEye] };
+                        if part.is_null() {
+                            continue;
+                        }
+                        let n: usize = msg_send![part, pointCount];
+                        let at: *const c_void = msg_send![part, normalizedPoints];
+                        if at.is_null() || !(4..=64).contains(&n) {
+                            continue;
+                        }
+                        let p: Vec<[f32; 2]> = std::slice::from_raw_parts(at.cast::<Spot>(), n)
+                            .iter()
+                            .map(|p| [(b[0] + p.x as f32 * (b[2] - b[0])) * w, (b[3] - p.y as f32 * (b[3] - b[1])) * h])
+                            .collect();
+                        eyes.extend(eye(&p, [w, h]));
+                    }
+                }
+                out.push(Face { area: b, sure, eyes });
+            }
+        }
+        Some(out)
+    })
+}
+
+/// The box around an eye and its height against its width, whichever way the head leans.
+fn eye(p: &[[f32; 2]], size: [f32; 2]) -> Option<([f32; 4], f32)> {
+    let far = |a: &[f32; 2], b: &[f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let ends = p.iter().flat_map(|a| p.iter().map(move |b| (a, b))).max_by(|x, y| far(x.0, x.1).total_cmp(&far(y.0, y.1)))?;
+    let long = far(ends.0, ends.1);
+    if long < 2.0 {
+        return None;
+    }
+    let d = [(ends.1[0] - ends.0[0]) / long, (ends.1[1] - ends.0[1]) / long];
+    let across = p.iter().map(|q| (q[1] - ends.0[1]) * d[0] - (q[0] - ends.0[0]) * d[1]);
+    let (lo, hi) = across.fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+    let side = |k: usize| p.iter().fold((f32::MAX, f32::MIN), |(a, b), q| (a.min(q[k] / size[k]), b.max(q[k] / size[k])));
+    let (x, y) = (side(0), side(1));
+    Some(([x.0, y.0, x.1, y.1], (hi - lo) / long))
+}
+
 /// The object at a place given in fractions of the picture, found by the system (macOS 14 and newer).
 /// Without a place it is everything that stands out from the background.
 pub fn object_at(px: &Pixels, at: Option<[f32; 2]>) -> Option<Object> {

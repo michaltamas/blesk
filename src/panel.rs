@@ -6,6 +6,7 @@ use crate::color::{self, Swatch};
 use crate::detail::Fine;
 use crate::edit::{self, Extra, Look, Spline, WHOLE};
 use crate::editor::{Editor, Hist, Kind, Press, RATIOS, Tab, Tool, Zone};
+use crate::film::{self, Bad, Film};
 use crate::kit::{self, ACCENT, BG, HOVER, Icon, LINE, PANEL, RAISED, TEXT, WEAK, icon_button};
 use crate::mask::{Area, Local, Part};
 use crate::model;
@@ -980,10 +981,19 @@ fn light_tab(ui: &mut Ui, e: &mut Editor) {
         };
     }
     if e.chosen.is_none() {
-        let b = ui.button(tr("Auto##light")).on_hover_text(tr("Sets exposure and dynamic range by the photo (A)"));
-        if b.clicked() {
-            e.auto_light();
-        }
+        ui.horizontal(|ui| {
+            let b = ui.button(tr("Auto##light")).on_hover_text(tr("Sets exposure, dynamic range and vibrance by the photo (A)"));
+            if b.clicked() {
+                e.auto_light();
+            }
+            if e.has_camera() {
+                let on = e.look.camera.is_some();
+                let b = ui.add(egui::Button::new(tr("Colors from the camera")).selected(on));
+                if b.on_hover_text(tr("The photo gets the colors and light of the picture the camera made itself. Your edits go on top of them.")).clicked() {
+                    e.camera_colors();
+                }
+            }
+        });
         ui.add_space(4.0);
     }
     let dirty = *both!(exposure) != 0.0 || *both!(contrast) != 0.0;
@@ -1126,10 +1136,15 @@ fn color_tab(ui: &mut Ui, e: &mut Editor) {
             }
         }
         ui.add_space(3.0);
-        let b = egui::Button::new(tr("Pick a gray place")).selected(e.tool == Tool::White);
-        if ui.add(b).on_hover_text(tr("Click something that should be gray or white and the colors balance out (W)")).clicked() {
-            e.take(if e.tool == Tool::White { Tool::Hand } else { Tool::White });
-        }
+        ui.horizontal(|ui| {
+            if ui.button(tr("Auto##light")).on_hover_text(tr("Balances the colors by the whole photo")).clicked() {
+                e.auto_white();
+            }
+            let b = egui::Button::new(tr("Pick a gray place")).selected(e.tool == Tool::White);
+            if ui.add(b).on_hover_text(tr("Click something that should be gray or white and the colors balance out (W)")).clicked() {
+                e.take(if e.tool == Tool::White { Tool::Hand } else { Tool::White });
+            }
+        });
     }) {
         (e.look.white, e.look.temperature, e.look.tint) = (None, 0.0, 0.0);
     }
@@ -1578,6 +1593,15 @@ fn name_field(ui: &mut Ui, e: &mut Editor, preset: bool) -> Option<String> {
     (go && !out.is_empty()).then_some(out)
 }
 
+/// New files are looked for after the folder was opened.
+fn open_presets() {
+    if let Some(d) = presets::folder() {
+        let _ = std::process::Command::new("open").arg(d).spawn();
+    }
+    presets::refresh();
+    film::refresh();
+}
+
 /// Presets, versions and history: whole looks that go on the photo with one click. Hovering shows them.
 fn looks_tab(ui: &mut Ui, e: &mut Editor) {
     e.want_past();
@@ -1636,14 +1660,47 @@ fn looks_tab(ui: &mut Ui, e: &mut Editor) {
                     e.naming = Some((true, String::new()));
                 }
                 if ui.button(tr("Folder")).on_hover_text(tr("Show the folder with presets in Finder")).clicked() {
-                    if let Some(d) = presets::folder() {
-                        let _ = std::process::Command::new("open").arg(d).spawn();
-                    }
-                    presets::refresh();
+                    open_presets();
                 }
             });
         }
     });
+    let dirty = e.look.film.is_some();
+    if section(ui, tr("Film looks"), dirty, |ui| {
+        let ctx = ui.ctx().clone();
+        let all = film::all(move || ctx.request_repaint());
+        let now = e.look.film.clone();
+        if let Some(f) = &mut e.look.film {
+            slide_at(ui, tr("Amount"), &mut f.strength, [0.0, 1.0], 1.0, "%", None);
+            match film::table(&f.name) {
+                Err(Bad::Missing) => note(ui, &trf("The file of the look {} is not in the folder.", &[&f.name])),
+                Err(Bad::Broken) => note(ui, tr("The file of this look can't be read.")),
+                Err(Bad::Log) => note(ui, tr("This look is made for a video recording Blesk doesn't know. For photos, choose a version for Rec. 709 or sRGB.")),
+                Ok(_) => {}
+            }
+        }
+        egui::ScrollArea::vertical().id_salt("films").max_height(300.0).show(ui, |ui| {
+            for (n, name) in all.iter().enumerate() {
+                let on = now.as_ref().is_some_and(|f| f.name == *name);
+                let (r, _) = layer_row(ui, n, Icon::Color, name, on, None);
+                if !on && r.hovered() {
+                    peek = Some(Look { film: Some(Film { name: name.clone(), strength: 1.0 }), ..e.look.clone() });
+                }
+                if r.clicked() {
+                    wear = Some(Look { film: (!on).then(|| Film { name: name.clone(), strength: 1.0 }), ..e.look.clone() });
+                }
+            }
+        });
+        if all.is_empty() {
+            note(ui, tr("Put .cube files into the folder with presets, for example film looks from the internet or film simulations from Fujifilm."));
+        }
+        ui.add_space(3.0);
+        if ui.button(tr("Folder")).on_hover_text(tr("Show the folder with presets in Finder")).clicked() {
+            open_presets();
+        }
+    }) {
+        e.look.film = None;
+    }
     section(ui, tr("Versions"), false, |ui| {
         let mut remove = None;
         let mut replace = None;

@@ -92,6 +92,8 @@ pub fn what(a: &Look, b: &Look) -> &'static str {
     see((a.clarity, a.texture, a.dehaze) != (b.clarity, b.texture, b.dehaze), tr("Clarity"));
     see(a.vignette != b.vignette, tr("Vignette"));
     see(a.fine != b.fine, tr("Sharpness and noise"));
+    see(a.camera != b.camera, tr("Colors from the camera"));
+    see(a.film != b.film, tr("Film look"));
     see(a.shape != b.shape, tr("Geometry"));
     see(a.locals != b.locals, tr("Layers"));
     see(a.spots != b.spots, tr("Retouch"));

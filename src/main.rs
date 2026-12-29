@@ -37,6 +37,7 @@ mod embed;
 mod settings;
 mod editor;
 mod export;
+mod film;
 mod finder;
 mod history;
 mod focus;
@@ -77,6 +78,7 @@ struct Args {
     lang: Option<String>,
     import: Option<PathBuf>,
     similar: bool,
+    eyes: bool,
     compare: Option<usize>,
 }
 
@@ -87,6 +89,7 @@ fn args() -> Args {
         let mut text = || it.next().and_then(|v| v.into_string().ok());
         match x.to_str() {
             Some("--similar") => a.similar = true,
+            Some("--eyes") => a.eyes = true,
             Some("--compare") => a.compare = text().and_then(|v| v.parse().ok()),
             Some("--import") => a.import = it.next().map(PathBuf::from),
             Some("--screenshot") => a.screenshot = it.next().map(PathBuf::from),
@@ -217,7 +220,8 @@ fn main() -> eframe::Result {
                 app.set_offer(app::Offer::Ask);
             }
             app.tree.focused = a.tree;
-            app.set.similar |= a.similar;
+            app.set.similar |= a.similar || a.eyes;
+            app.set.eyes |= a.eyes;
             app.demo_compare = a.compare;
             app.demo_stars = checking && a.stars;
             app.demo_pick = checking && a.pick;

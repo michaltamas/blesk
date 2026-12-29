@@ -32,8 +32,8 @@ pub struct Compare {
     first: usize,
     /// Display pixels per photo pixel, `None` is the whole photo; and the point of the photo in the middle.
     pub zoom: Option<f32>,
-    center: Vec2,
-    pub sharp: HashMap<u64, f32>,
+    pub center: Vec2,
+    pub seen: HashMap<u64, similar::Seen>,
     from_viewer: bool,
     /// All show the same scene, so their sharpness can be compared.
     alike: bool,
@@ -42,7 +42,7 @@ pub struct Compare {
 impl Compare {
     fn new(items: Vec<Arc<Item>>, focus: usize, from_viewer: bool) -> Self {
         let center = Vec2::splat(0.5);
-        Self { items, out: HashSet::new(), focus, first: 0, zoom: None, center, sharp: HashMap::new(), from_viewer, alike: false }
+        Self { items, out: HashSet::new(), focus, first: 0, zoom: None, center, seen: HashMap::new(), from_viewer, alike: false }
     }
 
     /// Photos still in the game.
@@ -127,14 +127,14 @@ impl App {
         let i = self.measure.remove(0);
         self.in_background(ctx, move || {
             let made = std::panic::catch_unwind(|| decode::system(&i, 3000, None, &|| true));
-            Outcome::Measured(i.id, made.ok().flatten().map_or(0.0, |d| similar::sharpness(&d.px)))
+            Outcome::Measured(i.id, made.ok().flatten().map(|d| similar::see(&d.px)).unwrap_or_default())
         });
     }
 
-    pub fn measured(&mut self, id: u64, sharp: f32) {
+    pub fn measured(&mut self, id: u64, seen: similar::Seen) {
         self.measuring = false;
         if let Some(c) = &mut self.compare {
-            c.sharp.insert(id, sharp);
+            c.seen.insert(id, seen);
         }
     }
 
@@ -245,7 +245,7 @@ impl App {
         if let Some((k, q)) = hover.and_then(|q| Some((under(q)?, q))).filter(|_| !busy) {
             let by = pinch * 1.25f32.powf(notches);
             let now = c.zoom.unwrap_or(fit(k));
-            let to = if resp.double_clicked() { Some(if c.zoom.is_some() { 0.0 } else { 1.0 }) } else { (by != 1.0).then_some(now * by) };
+            let to = if resp.double_clicked() || wanted.take().is_some() { Some(if c.zoom.is_some() { 0.0 } else { 1.0 }) } else { (by != 1.0).then_some(now * by) };
             if let Some(to) = to {
                 let at = point(&c, k, q);
                 let to = to.min(MAX_ZOOM);
@@ -271,8 +271,12 @@ impl App {
             }
         }
 
-        let best = similar::sharpest(left.iter().filter_map(|i| Some((i.id, *c.sharp.get(&i.id)?))));
-        let all_measured = c.alike && left.iter().all(|i| c.sharp.contains_key(&i.id));
+        let seen: Vec<_> = left.iter().filter_map(|i| Some((i.id, c.seen.get(&i.id)?))).collect();
+        let all_measured = c.alike && seen.len() == left.len();
+        let best = similar::best(&seen).filter(|_| all_measured);
+        // Rejected shots still help to tell whose eyes are closed.
+        let whole: Vec<_> = c.seen.iter().map(|(id, s)| (*id, s)).collect();
+        let shut = if c.alike { similar::closed(&whole) } else { HashSet::new() };
         let mut full = false;
         for (k, i) in shown.iter().enumerate() {
             let on = c.first + k == c.focus;
@@ -311,8 +315,11 @@ impl App {
             let stars = self.stars_of(i);
             kit::paint_stars(p, pos2(x, row.center().y), stars, 14.0);
             x += stars as f32 * 14.0 + 8.0;
-            if all_measured && best == Some(i.id) {
-                kit::text_in(p, row.with_min_x(x), Align2::LEFT_CENTER, tr("Probably the sharpest"), 12.0, kit::KEPT);
+            if let Some((_, faces)) = best.filter(|b| b.0 == i.id) {
+                let t = if faces { tr("Probably the best") } else { tr("Probably the sharpest") };
+                kit::text_in(p, row.with_min_x(x), Align2::LEFT_CENTER, t, 12.0, kit::KEPT);
+            } else if shut.contains(&i.id) {
+                kit::text_in(p, row.with_min_x(x), Align2::LEFT_CENTER, tr("Eyes probably closed"), 12.0, kit::REJECTED);
             }
             kit::flag_tag(p, pictures[k], self.ratings.flag(&i.path), 22.0);
             if let Some(n) = slot.and_then(|s| s.info.as_ref()) {

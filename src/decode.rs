@@ -63,6 +63,8 @@ pub struct Decoded {
     pub meta: Option<Meta>,
     /// Orientation stored in the file, by which the pixels are already rotated; 0 is unknown.
     pub turn: u16,
+    /// The picture comes from the camera's own preview, so it already has its colors.
+    pub own: bool,
 }
 
 /// A camera-embedded preview up to this size is stored as is.
@@ -130,7 +132,7 @@ fn tiny(e: &Embedded, j: Jpeg, data: &[u8]) -> Option<Decoded> {
     let rows = (y..y + ch).flat_map(|r| px.px[r * w + x..r * w + x + cw].iter().copied()).collect();
     let px = Pixels { size: [cw, ch], px: rows }.oriented(e.orientation);
     let meta = Some(Meta { taken: e.taken.clone(), size: e.full(), more: None });
-    Some(Decoded { px, full: e.full(), soft: true, meta, turn: e.orientation.max(1) })
+    Some(Decoded { px, full: e.full(), soft: true, meta, turn: e.orientation.max(1), own: true })
 }
 
 /// Quick display: the embedded preview, otherwise the system's downscale.
@@ -203,7 +205,7 @@ pub fn system(i: &Item, max_px: u32, cache: Option<&Path>, go: &dyn Fn() -> bool
     if full[0] == 0 {
         full = [px.size[0] as u32, px.size[1] as u32];
     }
-    Some(Decoded { px, full, soft: false, meta: None, turn })
+    Some(Decoded { px, full, soft: false, meta: None, turn, own: false })
 }
 
 /// A video stands in the list as a picture from its beginning.
@@ -211,14 +213,14 @@ fn film(i: &Item, max_px: u32, cache: Option<&Path>) -> Option<Decoded> {
     let Some(pic) = native::poster(&i.path, max_px) else {
         // Only a sound, or a format macOS does not know: still something to click on.
         let px = i.path.exists().then(native::blank)?;
-        return Some(Decoded { full: px.size.map(|n| n as u32), px, soft: false, meta: None, turn: 1 });
+        return Some(Decoded { full: px.size.map(|n| n as u32), px, soft: false, meta: None, turn: 1, own: false });
     };
     if let Some(c) = cache.filter(|_| max_px <= LARGE_PX) {
         disk::write_safely(&thumb_file(c, i, max_px), |f| pic.save_jpeg(f, CACHE_QUALITY, 1));
     }
     let px = pic.pixels(None)?;
     let full = if max_px <= LARGE_PX { px.size.map(|n| n as u32) } else { native::film(&i.path).map_or(px.size.map(|n| n as u32), |f| f.size) };
-    Some(Decoded { px, full, soft: false, meta: None, turn: 1 })
+    Some(Decoded { px, full, soft: false, meta: None, turn: 1, own: false })
 }
 
 fn film_info(i: &Item) -> Option<Info> {
@@ -317,7 +319,14 @@ fn finish(e: &Embedded, j: Jpeg, max_px: u32, px: Pixels, turn: u16) -> Option<D
         soft: (long as f32) < max_px as f32 * 0.7,
         meta: Some(Meta { taken: e.taken.clone(), size: full, more: None }),
         turn: turn.max(1),
+        own: true,
     })
+}
+
+/// The picture the camera itself made of the shot.
+pub fn own_preview(i: &Item, max_px: u32) -> Option<Pixels> {
+    let d = built_in(i, max_px, None)?;
+    (d.px.size[0].max(d.px.size[1]) >= 500).then_some(d.px)
 }
 
 // ---------------------------------------------------------------- previews from the NAS on this computer

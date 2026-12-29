@@ -6,6 +6,7 @@ use crate::decode;
 use crate::detail::{self, Fine};
 use crate::edit::{Base, Look};
 use crate::embed;
+use crate::film;
 use crate::kit::{self, WEAK};
 use crate::lang::{self, mark, tr, trf};
 use crate::mac::{self, Pixels, Way};
@@ -139,7 +140,10 @@ fn picture(item: &Item, look: &Look, r: &Recipe) -> Option<Pixels> {
     let mut d = decode::full_p3(item)?;
     let facts = settings::facts(item, true);
     retouch::apply(&mut d, facts.orientation, &look.spots, settings::salt(item));
-    let d = detail::apply(&d, &look.fine, 1.0).unwrap_or(d);
+    let mut d = detail::apply(&d, &look.fine, 1.0).unwrap_or(d);
+    if let Some(m) = &look.camera {
+        film::repaint(&mut d, m);
+    }
     let mut out = Base::new(d, facts).render(look);
     let [w, h] = out.size;
     let long = w.max(h);
@@ -522,6 +526,54 @@ mod tests {
             save("3", &Look { shape: s.unwrap_or(plain.shape), ..plain.clone() });
             let r = Recipe { long: 1200, marked: true, text: "© Blesk".into(), folder: Some(out.clone()), ..Recipe::default() };
             export(&i, &auto, &r).unwrap();
+        }
+    }
+
+    /// Colors of the camera and a film look must be the same in thumbnails, when viewing and in exported photos.
+    /// `RAWS=<folder> OUT=<folder> cargo test --release same_everywhere -- --ignored --nocapture`; works on copies.
+    #[test]
+    #[ignore]
+    fn same_everywhere() {
+        let get = |k: &str| PathBuf::from(std::env::var_os(k).unwrap());
+        let out = get("OUT");
+        let films = crate::presets::folder().unwrap();
+        std::fs::create_dir_all(&films).unwrap();
+        // A half darker and reddish look.
+        std::fs::write(films.join("Test red.cube"), "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 .7 0\n1 .7 0\n0 0 .5\n1 0 .5\n0 .7 .5\n1 .7 .5\n").unwrap();
+        let red = crate::film::Film { name: "Test red".into(), strength: 0.5 };
+        for from in scan::list(&get("RAWS")).unwrap().items.iter().filter(|i| i.kind == decode::Kind::Raw) {
+            let camera = crate::film::camera(from).map(Arc::new);
+            for (n, look) in [
+                ("plain", Look { exposure: 0.01, ..Look::default() }),
+                ("camera", Look { camera: camera.clone(), ..Look::default() }),
+                ("film", Look { film: Some(red.clone()), ..Look::default() }),
+                ("both", Look { camera, film: Some(red.clone()), exposure: 0.3, ..Look::default() }),
+            ] {
+                let d = out.join(n);
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::copy(&from.path, d.join(&from.name)).unwrap();
+                let i = scan::list(&d).unwrap().items.iter().find(|i| i.name == from.name).unwrap().clone();
+                let i = settings::save(&i, &settings::Change { look: Some(look.clone()), stars: None, label: None, versions: None, words: None, caption: None, age: 0 }).unwrap();
+                let s = settings::of(&i);
+                assert_eq!((&s.look.camera, &s.look.film), (&look.camera, &look.film));
+                let small = |p: &Pixels| p.shrunk(120);
+                let (thumb, _) = crate::thumbs::make(&i, crate::thumbs::Tier::Large, None, true, &|| true).unwrap();
+                let seen = settings::dress(&i, &s, decode::system(&i, 1400, None, &|| true).unwrap()).px;
+                let r = Recipe { long: 1400, sharpen: false, srgb: false, folder: Some(d.clone()), ..Recipe::default() };
+                let made = export(&i, &s.look, &r).unwrap();
+                let made = scan::list(&d).unwrap().items.iter().find(|i| i.path == made).unwrap().clone();
+                let made = decode::system(&made, 1400, None, &|| true).unwrap().px;
+                let far = |a: &Pixels, b: &Pixels| {
+                    let (a, b) = (small(a), small(b));
+                    // Rounding may take one row away.
+                    let [w, h] = std::array::from_fn(|k| a.size[k].min(b.size[k]));
+                    assert!((0..2).all(|k| a.size[k].abs_diff(b.size[k]) <= 1), "{:?} {:?}", a.size, b.size);
+                    let at = |p: &Pixels, x: usize, y: usize| p.px[y * p.size[0] + x].to_array();
+                    let sum: u32 = (0..w * h).flat_map(|i| (0..3).map(move |k| (i % w, i / w, k))).map(|(x, y, k)| at(&a, x, y)[k].abs_diff(at(&b, x, y)[k]) as u32).sum();
+                    format!("{:.2}", sum as f32 / (w * h * 3) as f32)
+                };
+                println!("{} {n}: viewing to export {}, to thumbnail {}", i.name, far(&seen, &made), far(&seen, &thumb));
+            }
         }
     }
 }

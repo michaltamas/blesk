@@ -205,6 +205,14 @@ impl App {
             {
                 crate::decode::LEARNED.store(self.set.learned, std::sync::atomic::Ordering::Relaxed);
             }
+            let mut eyes = self.set.eyes;
+            if ui
+                .checkbox(&mut eyes, tr("Mark closed eyes in similar shots"))
+                .on_hover_text(tr("Shots where somebody has closed eyes that are open in another shot of the series. Everything is found out on this Mac."))
+                .changed()
+            {
+                self.show_eyes(eyes);
+            }
             ui.separator();
             for (l, name) in Lang::ALL {
                 if ui.selectable_label(self.set.lang == l, name).clicked() {
@@ -503,6 +511,9 @@ impl App {
                         let b = Rect::from_min_size(pic.right_bottom() - vec2(38.0, 20.0), vec2(34.0, 16.0));
                         p.rect_filled(b, 3.0, Color32::from_black_alpha(165));
                         p.text(b.center(), Align2::CENTER_CENTER, format!("{}/{}", g.at + 1, g.of), kit::font(10.5), TEXT);
+                        if self.shut.contains(&item.id) {
+                            closed_eye(&p, b.translate(vec2(-26.0, 0.0)).with_max_x(b.left() - 4.0));
+                        }
                     }
                     let corner = pic.left_bottom() + vec2(3.0, -3.0);
                     kit::star_tag(&p, corner, self.stars_of(&item), (cell / 9.0).clamp(9.0, 16.0));
@@ -950,6 +961,17 @@ fn badge(p: &egui::Painter, r: Rect, with: Option<&str>) {
     let b = Rect::from_min_size(r.right_top() - vec2(w, 0.0), vec2(w, 15.0));
     p.rect_filled(b, 3.0, Color32::from_black_alpha(165));
     p.text(b.center(), Align2::CENTER_CENTER, text, kit::font(9.5), ACCENT);
+}
+
+/// An eye that is closed: the lid and lashes.
+fn closed_eye(p: &egui::Painter, r: Rect) {
+    p.rect_filled(r, 3.0, Color32::from_black_alpha(165));
+    let st = Stroke::new(1.4, kit::REJECTED);
+    let at = |x: f32| r.center() + vec2(x, 1.5 - x * x * 0.08);
+    p.add(egui::Shape::line((-6..=6).map(|x| at(x as f32)).collect(), st));
+    for x in [-4.0f32, 0.0, 4.0] {
+        p.line_segment([at(x), at(x) + vec2(x * 0.3, 3.0)], st);
+    }
 }
 
 pub fn stars_label(s: Stars) -> String {

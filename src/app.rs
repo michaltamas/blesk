@@ -106,6 +106,8 @@ pub struct Settings {
     pub hold: bool,
     /// Show which shots are similar.
     pub similar: bool,
+    /// Mark similar shots where somebody has closed eyes.
+    pub eyes: bool,
     /// Develop RAWs with the learned models of macOS when zoomed in the editor and when saving copies.
     pub learned: bool,
     /// Look for new versions once a day; when it was the last time and which version is not wanted.
@@ -131,7 +133,7 @@ pub enum Offer {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { grid: true, thumb: 160.0, sort: Sort::Name, desc: false, strip: 128.0, folder: None, asked: false, lang: Lang::En, pair: true, hold: false, similar: false, learned: true, updates: true, checked: 0, skipped: String::new(),
+        Self { grid: true, thumb: 160.0, sort: Sort::Name, desc: false, strip: 128.0, folder: None, asked: false, lang: Lang::En, pair: true, hold: false, similar: false, eyes: false, learned: true, updates: true, checked: 0, skipped: String::new(),
             import_to: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Pictures"),
             import_backup: None,
             import_twice: false,
@@ -174,6 +176,7 @@ impl Settings {
                 "pair" => s.pair = v == "1",
                 "hold" => s.hold = v == "1",
                 "similar" => s.similar = v == "1",
+                "eyes" => s.eyes = v == "1",
                 "learned" => s.learned = v == "1",
                 "updates" => s.updates = v == "1",
                 "checked" => s.checked = v.parse().unwrap_or(0),
@@ -197,7 +200,7 @@ impl Settings {
         let folder = self.folder.as_deref().and_then(Path::to_str).unwrap_or_default();
         let path = |p: &Path| p.to_str().filter(|t| !t.contains('\n')).map(str::to_owned);
         let mut more = format!("updates={}\nchecked={}\nskipped={}\n", self.updates as u8, self.checked, self.skipped);
-        more += &format!("similar={}\nlearned={}\nimport-twice={}\nimport-layout={}\n", self.similar as u8, self.learned as u8, self.import_twice as u8, self.import_layout.code());
+        more += &format!("similar={}\neyes={}\nlearned={}\nimport-twice={}\nimport-layout={}\n", self.similar as u8, self.eyes as u8, self.learned as u8, self.import_twice as u8, self.import_layout.code());
         for (k, p) in [("import-to", Some(&self.import_to)), ("import-backup", self.import_backup.as_ref())] {
             if let Some(t) = p.and_then(|p| path(p)) {
                 more += &format!("{k}={t}\n");
@@ -290,6 +293,12 @@ fn read_print(i: &Arc<Item>) -> Option<(u64, Arc<Print>)> {
     Some((i.id, Arc::new(Print::new(&made.ok()??.0))))
 }
 
+fn read_eyes(i: &Arc<Item>) -> Option<(u64, similar::Seen)> {
+    let made = std::panic::catch_unwind(|| decode::quick(i, 1600, None, &|| true).map(|d| similar::see(&d.px)));
+    // One that can't be read has nothing to say either.
+    Some((i.id, made.ok().flatten().unwrap_or_default()))
+}
+
 type Marks = (Arc<Item>, Arc<settings::Settings>);
 
 /// Stars, the label and keywords written with the photo.
@@ -331,6 +340,12 @@ pub struct App {
     pub prints: HashMap<u64, Arc<Print>>,
     pub groups: HashMap<u64, Place>,
     printer: Option<Indexer<(u64, Arc<Print>)>>,
+    /// Faces in similar shots, and the shots with closed eyes.
+    pub seen: HashMap<u64, similar::Seen>,
+    pub shut: HashSet<u64>,
+    watcher: Option<Indexer<(u64, similar::Seen)>>,
+    /// The present groups have been looked through.
+    watched: bool,
     /// Prints have already been looked up for this content of the folder.
     printed: bool,
     /// Something has changed since the groups were computed.
@@ -478,6 +493,10 @@ impl App {
             saver: Saver::new(outcomes.0.clone(), ctx),
             prints: HashMap::new(),
             groups: HashMap::new(),
+            seen: HashMap::new(),
+            shut: HashSet::new(),
+            watcher: None,
+            watched: false,
             printer: None,
             printed: false,
             regroup: false,
@@ -585,6 +604,8 @@ impl App {
         self.printer = None;
         self.prints.clear();
         self.groups.clear();
+        self.forget_eyes();
+        self.seen.clear();
         self.set.folder = Some(self.folder.clone());
         self.tree.reveal(&self.folder, &self.scanner);
         self.rescan();
@@ -752,6 +773,7 @@ impl App {
             }
         }
         self.find_similar(ctx);
+        self.find_closed(ctx);
         self.thumbs.poll(ctx);
         self.loader.poll(ctx);
     }
@@ -802,12 +824,58 @@ impl App {
             return;
         }
         let changed = self.groups != groups;
+        self.watched &= !changed;
         self.groups = groups;
         if changed && self.filter == Filter::Similar && self.viewer.is_none() && self.compare.is_none() {
             self.refresh();
         }
         if let Some(i) = self.demo_compare.take().and_then(|n| self.view.get(n).cloned()) {
             self.compare_soon = Some(i);
+        }
+    }
+
+    /// Closed eyes in groups of similar shots; nothing is done until the person turns it on.
+    fn find_closed(&mut self, ctx: &egui::Context) {
+        if !self.set.eyes || !self.set.similar {
+            return;
+        }
+        if let Some(ix) = &self.watcher {
+            let (got, ended) = ix.take();
+            self.seen.extend(got);
+            if ended {
+                self.watcher = None;
+                let mut by: HashMap<u32, Vec<(u64, &similar::Seen)>> = HashMap::new();
+                for (id, p) in &self.groups {
+                    if let Some(s) = self.seen.get(id) {
+                        by.entry(p.group).or_default().push((*id, s));
+                    }
+                }
+                self.shut = by.values().flat_map(|g| similar::closed(g)).collect();
+            }
+        }
+        if !self.watched && self.watcher.is_none() && !self.groups.is_empty() && !self.comparing_shots() && self.viewer.is_none() {
+            self.watched = true;
+            // The whole photo would have to come over the network, that is not worth it.
+            let some: Vec<_> = self.items.iter().filter(|i| !i.remote && self.groups.contains_key(&i.id) && !self.seen.contains_key(&i.id)).cloned().collect();
+            self.watcher = Some(index(some, ctx.clone(), read_eyes));
+        }
+    }
+
+    fn forget_eyes(&mut self) {
+        (self.watcher, self.watched) = (None, false);
+        self.shut.clear();
+    }
+
+    /// Closed eyes are still being looked for; only the check screenshot waits for it.
+    fn watching(&self) -> bool {
+        self.watcher.is_some() || (self.set.eyes && !self.watched && !self.groups.is_empty() && self.viewer.is_none())
+    }
+
+    pub fn show_eyes(&mut self, on: bool) {
+        self.set.eyes = on;
+        self.forget_eyes();
+        if on && !self.set.similar {
+            self.show_similar(true);
         }
     }
 
@@ -821,6 +889,7 @@ impl App {
         if !on {
             self.groups.clear();
             self.printer = None;
+            self.forget_eyes();
         }
     }
 
@@ -1183,7 +1252,7 @@ impl eframe::App for App {
             let sharp = || self.view.get(v.index).and_then(|i| self.loader.slot(i.id)).is_some_and(|s| s.sharp);
             v.mark.is_none() || self.marks.is_some() && sharp()
         });
-        let ready = marked && self.viewer.as_ref().is_none_or(Viewer::drawn) && !self.comparing_shots() && self.demo_compare.is_none() && !self.measuring;
+        let ready = marked && self.viewer.as_ref().is_none_or(Viewer::drawn) && !self.comparing_shots() && !self.watching() && self.demo_compare.is_none() && !self.measuring;
         if let Some(s) = &mut self.shot {
             s.tick(&ctx, ready);
         }
@@ -1384,7 +1453,7 @@ mod tests {
             let mut out = ctx.run_ui(raw, |ui| {
                 app.poll(&ctx);
                 app.poll_actions();
-                if app.viewer.is_some() { app.show_viewer(ui, 1200) } else { app.show_browser(ui) }
+                if app.compare.is_some() { app.show_compare(ui, 1200) } else if app.viewer.is_some() { app.show_viewer(ui, 1200) } else { app.show_browser(ui) }
                 app.overlays(&ctx);
             });
             out.textures_delta.clear();
@@ -1424,9 +1493,35 @@ mod tests {
             s.iter().map(|s| s.value).collect()
         }
         until(&mut app, &mut frame, |a| !a.scanning && a.view.len() == 2);
+        // The same place of the photo stays under the cursor when Z zooms in the comparison.
+        let first = app.view[0].clone();
+        app.start_compare(&ctx, &first);
+        frame(&mut app, vec![Event::PointerMoved(pos2(200.0, 380.0))], Modifiers::NONE);
+        key(&mut app, &mut frame, Key::Z, Modifiers::NONE);
+        let c = app.compare.as_ref().unwrap();
+        assert!(c.zoom == Some(1.0) && c.center.x < 0.45, "{:?} {:?}", c.zoom, c.center);
+        key(&mut app, &mut frame, Key::Z, Modifiers::NONE);
+        assert!(app.compare.as_ref().unwrap().zoom.is_none());
+        app.compare = None;
+
         app.open_photo(1);
         app.viewer.as_mut().unwrap().start_edit(crate::actions::First::None);
         until(&mut app, &mut frame, |a| a.viewer.as_ref().is_some_and(Viewer::drawn));
+
+        // Z zooms to the place under the cursor and back.
+        let mut zoomed = |app: &mut App, at: [f32; 2]| {
+            frame(app, vec![Event::PointerMoved(pos2(at[0], at[1]))], Modifiers::NONE);
+            key(app, &mut frame, Key::Z, Modifiers::NONE);
+            let e = app.viewer.as_mut().unwrap().editor().unwrap();
+            let got = (e.zoom, e.pan);
+            key(app, &mut frame, Key::Z, Modifiers::NONE);
+            let e = app.viewer.as_mut().unwrap().editor().unwrap();
+            assert!(e.zoom.is_none() && e.pan == egui::Vec2::ZERO);
+            got
+        };
+        let (a, b) = (zoomed(&mut app, [600.0, 350.0]), zoomed(&mut app, [800.0, 450.0]));
+        assert!(a.0 == Some(1.0) && b.0 == Some(1.0), "{a:?} {b:?}");
+        assert!(a.1.x > b.1.x + 20.0 && a.1.y > b.1.y + 10.0, "{a:?} {b:?}");
 
         key(&mut app, &mut frame, Key::B, Modifiers::NONE);
         drag(&mut app, &mut frame, [700.0, 420.0], [840.0, 420.0]);
@@ -1598,6 +1693,7 @@ mod tests {
             pair: false,
             hold: true,
             similar: true,
+            eyes: true,
             learned: false,
             updates: false,
             checked: 77,

@@ -8,6 +8,7 @@ use crate::detail::{self, Fine};
 use crate::disk::{self, Reader};
 use crate::edit::{Base, Extra, Facts, Look, WHOLE};
 use crate::embed;
+use crate::film::{self, Film, Match};
 use crate::mask::{Area, Local, Part, Sliders, Stroke};
 use crate::rating;
 use crate::retouch::{self, Spot};
@@ -133,6 +134,11 @@ pub fn read(d: &Doc, raw: bool) -> Settings {
     l.locals = Arc::new(locals(d));
     l.colors = Arc::new(colors(d));
     l.spots = Arc::new(spots(d));
+    l.camera = d.get(BLESK, "CameraColors").filter(|_| raw).and_then(|t| Match::parse(&t)).map(Arc::new);
+    l.film = d.get(BLESK, "Film").filter(|n| !n.is_empty()).map(|n| {
+        let k = d.get(BLESK, "FilmAmount").and_then(|s| number(&s)).unwrap_or(100.0);
+        Film { name: n.into(), strength: (k / 100.0).clamp(0.0, 1.0) }
+    });
 
     let on = |n: &str| num(n) != 0.0;
     let h = &mut out.hidden;
@@ -637,6 +643,21 @@ fn write(d: &mut Doc, old: &Look, new: &Look, raw: bool, facts: &Facts) {
     }
     d.set(TIFF, "Orientation", &s.shown(facts.orientation).to_string());
     write_fine(d, &old.fine, &new.fine, raw);
+    if old.camera != new.camera {
+        match &new.camera {
+            Some(m) => d.set(BLESK, "CameraColors", &m.text()),
+            None => d.remove(BLESK, "CameraColors"),
+        }
+    }
+    if old.film != new.film {
+        match &new.film {
+            Some(f) => {
+                d.set(BLESK, "Film", &f.name);
+                d.set(BLESK, "FilmAmount", &format!("{}", (f.strength * 100.0).round() as i32));
+            }
+            None => ["Film", "FilmAmount"].iter().for_each(|n| d.remove(BLESK, n)),
+        }
+    }
     if old.extra != new.extra {
         write_extra(d, old.extra.as_deref(), new.extra.as_deref());
     }
@@ -1087,6 +1108,9 @@ pub fn dress(i: &Item, s: &Settings, d: Decoded) -> Decoded {
     if let Some(p) = detail::apply(&px, &look.fine, scale) {
         px = p;
     }
+    if let Some(m) = look.camera.as_ref().filter(|_| !d.own) {
+        film::repaint(&mut px, m);
+    }
     Decoded { px: Base::new(px, f).render(&look), full, ..d }
 }
 
@@ -1381,6 +1405,8 @@ mod tests {
             colors: Arc::new(vec![red]),
             spots: Arc::new(vec![spot, clone]),
             extra: Some(Arc::new(extra)),
+            camera: raw.then(|| Arc::new(Match::parse(&"7f03".repeat(540)).unwrap())),
+            film: Some(Film { name: "Fuji/Classic & <Neg>".into(), strength: 0.65 }),
             shape: Shape { crop: [0.1, 0.12, 0.8, 0.9], angle: -1.5, orientation: 6, persp_v: 0.1, ..Shape::default() },
             ..Look::default()
         }

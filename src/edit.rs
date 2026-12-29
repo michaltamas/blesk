@@ -4,6 +4,7 @@
 use crate::mac::Pixels;
 use crate::color::{self, Cube, Swatch};
 use crate::detail::{Fine, Grain};
+use crate::film::{self, Film, Match};
 use crate::mask::{Local, Weight};
 use crate::retouch::Spot;
 use eframe::egui::Color32;
@@ -43,9 +44,23 @@ pub struct Look {
     pub spots: Arc<Vec<Spot>>,
     /// Sharpening, noise and grain. The first two are done on the pixels before all else, see `detail`.
     pub fine: Fine,
+    /// The camera's own colors; they too are done on the pixels first.
+    pub camera: Option<Arc<Match>>,
+    /// A film look over the finished colors.
+    pub film: Option<Film>,
 }
 
 impl Look {
+    /// White balance found by the photo: kelvins and tint for RAW, otherwise both sliders.
+    pub fn set_white(&mut self, w: [f32; 2], kelvins: bool) {
+        if kelvins {
+            self.white = Some(w);
+            (self.temperature, self.tint) = (0.0, 0.0);
+        } else {
+            [self.temperature, self.tint] = w;
+        }
+    }
+
     /// Changes curves and colors; when all are neutral, nothing is left that would slow down the math.
     pub fn tweak(&mut self, f: impl FnOnce(&mut Extra)) {
         let mut x = self.extra.as_deref().cloned().unwrap_or_default();
@@ -629,7 +644,7 @@ impl Base {
 
     /// Colors as color selection sees them: after light and saturation, before color adjustments.
     fn plain_tone(&self, look: &Look) -> Tone {
-        let l = Look { colors: Arc::default(), extra: None, vignette: 0.0, ..look.clone() };
+        let l = Look { colors: Arc::default(), extra: None, vignette: 0.0, film: None, ..look.clone() };
         Tone::new(&l, &self.facts, &TUNE)
     }
 
@@ -823,7 +838,7 @@ impl Base {
         (Pixels { size, px }, real)
     }
 
-    /// Settings of light that suit the photo; colors, crop and the rest stay as they are.
+    /// Settings of light and vibrance that suit the photo; the other colors, crop and the rest stay as they are.
     pub fn auto(&self, look: &Look) -> Look {
         let small = self.smaller(360);
         let base = small.as_ref().unwrap_or(self);
@@ -865,8 +880,20 @@ impl Base {
         l.shadows = part((0.2 - s(0.12)) / 0.2, 0.5);
         l.whites = (find(-0.4, 0.5, 0.965, &|v| shares(&Look { whites: v, ..l.clone() })(0.995)) * 100.0).round() / 100.0;
         l.blacks = (find(-0.5, 0.3, 0.02, &|v| shares(&Look { blacks: v, ..l.clone() })(0.005)) * 100.0).round() / 100.0;
+        // Paler photos get a little more color; what the user has already set stays.
+        let gray = look.extra.as_ref().is_some_and(|x| x.gray);
+        if look.vibrance == 0.0 && look.saturation == 0.0 && !gray {
+            let p = base.render(&l);
+            let (sum, n) = p.px.iter().filter(|c| **c != EMPTY).fold((0.0, 0), |(s, n), c| {
+                let (max, min) = (c.r().max(c.g()).max(c.b()), c.r().min(c.g()).min(c.b()));
+                (s + (max - min) as f32 / max.max(24) as f32, n + 1)
+            });
+            let vivid = sum / n.max(1) as f32;
+            // Fog and photos without colors should stay as they are.
+            l.vibrance = part(smooth(vivid / 0.12) * (0.55 - vivid) / 0.35, 0.2);
+        }
         Look {
-            exposure: l.exposure, contrast: 0.0, highlights: l.highlights, shadows: l.shadows, whites: l.whites, blacks: l.blacks,
+            exposure: l.exposure, contrast: 0.0, highlights: l.highlights, shadows: l.shadows, whites: l.whites, blacks: l.blacks, vibrance: l.vibrance,
             ..look.clone()
         }
     }
@@ -887,6 +914,21 @@ impl Base {
         if luma(c) < 0.003 {
             return None;
         }
+        self.balance(c, raw)
+    }
+
+    /// White balance estimated from the whole photo. It goes only part of the way, so that the mood of
+    /// the light stays, and a strong color like a sunset is not taken for a mistake as a whole.
+    pub fn auto_white(&self, raw: bool) -> Option<[f32; 2]> {
+        let small = self.smaller(360);
+        let c = cast(&small.as_ref().unwrap_or(self).px)?;
+        let far = (c[0] / c[1]).ln().hypot((c[2] / c[1]).ln());
+        let part = 0.55 * (0.4 / far.max(0.4));
+        self.balance(c.map(|x| x.powf(part)), raw)
+    }
+
+    /// Sliders that turn the given linear color gray.
+    fn balance(&self, c: [f32; 3], raw: bool) -> Option<[f32; 2]> {
         let from = self.facts.white.filter(|_| raw);
         // The temperature is searched on a scale where every step looks equally large to the eye.
         let value = |a: f32, b: f32| match from {
@@ -917,6 +959,49 @@ impl Base {
         let v = value(mid[0], mid[1]);
         Some(if from.is_some() { [(v[0] / 50.0).round() * 50.0, v[1].round()] } else { v.map(|x| (x * 100.0).round() / 100.0) })
     }
+}
+
+/// The color of light in the photo, linear. Two guesses are averaged: from the brighter places and from
+/// sharp edges, where a large blue sky or a lawn does not count much. `None` when nearly everything is blown or black.
+fn cast(p: &Pixels) -> Option<[f32; 3]> {
+    let [w, h] = p.size;
+    let table: Vec<f32> = (0..256).map(|v| to_linear(v as f32 / 255.0)).collect();
+    let good = |c: &Color32| *c != EMPTY && c.r().max(c.g()).max(c.b()) < 247 && c.r().min(c.g()).min(c.b()) > 5;
+    let linear = |c: &Color32| [c.r(), c.g(), c.b()].map(|v| table[v as usize]);
+    let (mut light, mut edge, mut n) = ([0.0f64; 3], [0.0f64; 3], 0);
+    for y in 0..h {
+        for x in 0..w {
+            let at = &p.px[y * w + x];
+            if !good(at) {
+                continue;
+            }
+            let c = linear(at);
+            n += 1;
+            for i in 0..3 {
+                light[i] += (c[i] as f64).powi(5);
+            }
+            if x + 2 >= w || y + 2 >= h {
+                continue;
+            }
+            let (a, b) = (&p.px[y * w + x + 2], &p.px[(y + 2) * w + x]);
+            if good(a) && good(b) {
+                let (a, b) = (linear(a), linear(b));
+                for i in 0..3 {
+                    edge[i] += (((c[i] - a[i]).powi(2) + (c[i] - b[i]).powi(2)) as f64).powf(2.5);
+                }
+            }
+        }
+    }
+    if n * 20 < w * h || n == 0 {
+        return None;
+    }
+    let ratio = |s: [f64; 3]| [0, 2].map(|i| ((s[i].max(1e-20) / s[1].max(1e-20)).ln() / 5.0) as f32);
+    let l = ratio(light);
+    // A smooth area has no edges to judge by.
+    let e = if edge.iter().all(|v| *v > 1e-12) { ratio(edge) } else { l };
+    let c = [((l[0] + e[0]) * 0.5).exp(), 1.0, ((l[1] + e[1]) * 0.5).exp()];
+    let y = luma(c);
+    Some(c.map(|x| x / y))
 }
 
 /// Strengths of the individual sliders, tuned against photos developed in Lightroom.
@@ -963,6 +1048,7 @@ struct Tone {
     colors: Option<Arc<Cube>>,
     hue: Option<f32>,
     toning: [f32; 2],
+    film: Option<(Arc<Cube>, f32)>,
 }
 
 impl Tone {
@@ -1029,6 +1115,7 @@ impl Tone {
             colors: Arc::default(),
             spots: Arc::default(),
             fine: Fine::default(),
+            camera: None,
             ..l.clone()
         };
         // A black and white photo has no colors, Lightroom skips them then too.
@@ -1048,6 +1135,7 @@ impl Tone {
             colors,
             hue: (l.hue != 0.0).then_some(l.hue),
             toning: l.toning,
+            film: l.film.as_ref().filter(|f| f.strength > 0.0).and_then(|f| Some((film::table(&f.name).ok()?, f.strength))),
         }
     }
 
@@ -1096,6 +1184,11 @@ impl Tone {
             let (y, t) = (luma(c), from_hue(self.toning[0], 1.0, 1.0));
             let k = y / luma(t).max(0.05);
             c = std::array::from_fn(|i| c[i] + (t[i] * k - c[i]) * self.toning[1] * 0.5);
+        }
+        if let Some((x, k)) = &self.film {
+            c = c.map(|v| v.clamp(0.0, 1.0));
+            let n = x.apply(c);
+            c = std::array::from_fn(|i| c[i] + (n[i] - c[i]) * k);
         }
         if r2 > 0.0 {
             let w = smooth((r2.sqrt() - 0.35) / 0.65);
@@ -1375,6 +1468,68 @@ mod tests {
         look.shape.persp_v = 1.0;
         let out = base(gray).render(&look);
         assert!(out.px.contains(&EMPTY) && warning(&out, [true; 2]).is_none());
+    }
+
+    /// On real photos: `PHOTOS=<folder> OUT=<folder> cargo test --release auto_of_real -- --ignored --nocapture`. Only reads.
+    #[test]
+    #[ignore]
+    fn auto_of_real_photos() {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT").unwrap());
+        let l = crate::scan::list(std::path::Path::new(&std::env::var_os("PHOTOS").unwrap())).unwrap();
+        let all: Vec<_> = l.items.iter().filter(|i| i.kind != crate::decode::Kind::Video).cloned().collect();
+        let some: Vec<_> = all.iter().step_by((all.len() / 24).max(1)).cloned().collect();
+        let lines = crate::kit::spread(&some, |i| {
+            let raw = i.kind == crate::decode::Kind::Raw;
+            let d = crate::decode::system(i, 600, None, &|| true)?;
+            let b = Base::new(d.px, Facts { orientation: d.turn.max(1), ..crate::settings::facts(i, true) });
+            let raw = raw && b.facts.white.is_some();
+            let t = std::time::Instant::now();
+            let w = b.auto_white(raw);
+            let took = t.elapsed();
+            let white = match w {
+                Some(w) if raw => Look { white: Some(w), ..Look::default() },
+                Some([t, n]) => Look { temperature: t, tint: n, ..Look::default() },
+                None => Look::default(),
+            };
+            let auto = b.auto(&white);
+            for (n, l) in [("1", &Look::default()), ("2", &white), ("3", &auto)] {
+                let p = b.render(l);
+                let rgb: Vec<u8> = p.px.iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
+                image::save_buffer(out.join(format!("{}-{n}.png", i.name)), &rgb, p.size[0] as u32, p.size[1] as u32, image::ColorType::Rgb8).unwrap();
+            }
+            Some(format!("{} {:?} -> {w:?} in {took:.1?}, vibrance {}", i.name, b.facts.white, auto.vibrance))
+        });
+        lines.into_iter().flatten().for_each(|l| println!("{l}"));
+    }
+
+    #[test]
+    fn automatic_white_and_vibrance() {
+        // Gray stripes with some color among them, in a warm light.
+        let px = |k: [f32; 3]| (0..90 * 60).map(|i| {
+            let v = 40.0 + ((i % 90) / 6 * 37 % 150) as f32;
+            let c = if i % 90 < 10 { [v, v * 0.6, v * 0.5] } else { [v; 3] };
+            let c: [u8; 3] = std::array::from_fn(|n| (c[n] * k[n]) as u8);
+            Color32::from_rgb(c[0], c[1], c[2])
+        }).collect();
+        let warm = Pixels { size: [90, 60], px: px([1.1, 1.0, 0.85]) };
+        let off = |p: &Pixels| { let m = mean(p); (m[0] - m[2]).abs() };
+        let b = base(warm.clone());
+        let [t, n] = b.auto_white(false).unwrap();
+        assert!(t < 0.0, "{t} {n}");
+        assert!(off(&b.render(&Look { temperature: t, tint: n, ..Look::default() })) < off(&warm) * 0.75);
+        let raw = Base::new(warm, Facts { orientation: 1, white: Some([5000.0, 5.0]) });
+        assert!(raw.auto_white(true).unwrap()[0] < 5000.0);
+        // Gray stays gray, nothing to judge by means no answer.
+        let gray = base(Pixels { size: [90, 60], px: (0..90 * 60).map(|i| Color32::from_gray((i % 200) as u8 + 20)).collect() });
+        let [t, n] = gray.auto_white(false).unwrap();
+        assert!(t.abs() <= 0.03 && n.abs() <= 0.03, "{t} {n}");
+        assert_eq!(gray.auto(&Look::default()).vibrance, 0.0);
+        assert!(base(Pixels { size: [40, 40], px: vec![Color32::WHITE; 1600] }).auto_white(false).is_none());
+        // Colors set by the user stay.
+        let b = base(photo(90, 60));
+        assert_eq!(b.auto(&Look { vibrance: 0.4, ..Look::default() }).vibrance, 0.4);
+        assert_eq!(b.auto(&Look { saturation: -0.3, ..Look::default() }).vibrance, 0.0);
+        assert!((0.0..=0.2).contains(&b.auto(&Look::default()).vibrance));
     }
 
     #[test]

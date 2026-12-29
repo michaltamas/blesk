@@ -14,10 +14,12 @@ A fast photo browser for macOS, RAW files included. *Blesk* is Slovak for "light
 - **Finding photos.** The search looks through names, keywords, descriptions, cameras and lenses. `W` writes keywords and a description to one or more photos, other programs read them too.
 - **Map.** Pins where the photos were taken; the list shows only those from the visible part.
 - **Videos.** MP4, MOV and M4V stand among the photos and play in place.
-- **Similar shots and comparison.** Bursts and repeated shots are joined together, `C` shows up to four of them side by side with a common zoom. Off by default, so it costs nothing until you turn it on.
+- **Similar shots and comparison.** Bursts and repeated shots are joined together, `C` shows up to four of them side by side with a common zoom. Off by default, so it costs nothing until you turn it on. Shots where somebody has closed eyes can be marked as well.
 - **Removing and moving things.** Paint over a thing or click it and Blesk fills the place from its surroundings, on your Mac and without any cloud. A thing can also be moved elsewhere or duplicated. Selecting by a click needs macOS 14. For larger things you can download a better fill (217 MB, once), the [LaMa](https://github.com/advimman/lama) model that then runs without the internet.
 - **Focus point.** `F` shows where the camera focused (Sony, Canon, Nikon, Fujifilm RAF) together with the sharp places.
-- **Editing that can always be taken back.** Light, color, curves, crop, sharpening, noise reduction, film grain, layers with masks and retouching. `A` adjusts the light automatically, one click straightens leaning buildings. Blesk makes a layer for the sky, the subject, the background, or for a person or a thing you click (macOS 14). The picture itself is never rewritten, only its settings are saved: for RAW files to an XMP file next to the photo, for JPG, TIFF, DNG and PNG into the metadata of the file.
+- **Editing that can always be taken back.** Light, color, curves, crop, sharpening, noise reduction, film grain, layers with masks and retouching. `A` adjusts the light automatically, white balance can be set automatically too, one click straightens leaning buildings. Blesk makes a layer for the sky, the subject, the background, or for a person or a thing you click (macOS 14). The picture itself is never rewritten, only its settings are saved: for RAW files to an XMP file next to the photo, for JPG, TIFF, DNG and PNG into the metadata of the file.
+- **Colors from the camera.** One click gives a RAW the colors and light of the picture the camera made itself, your edits go on top of them. One photo or many at once.
+- **Film looks.** `.cube` files put into the folder with presets, with adjustable strength. Looks made for F-Log, F-Log2 and S-Log3 recordings work on photos too.
 - **Presets, versions and history.** Save a look and put it on other photos, Lightroom presets work too. One photo can have several versions, and every earlier state can be returned to.
 - **Export.** One or many photos at once to JPEG, HEIC, PNG or TIFF, with a chosen size, quality, folder and watermark. The place where a photo was taken can be left out.
 - **Undo.** `⌘Z` takes back ratings, marks, renaming and moving to the Trash.
@@ -70,7 +72,7 @@ Press `?` in the app for the whole list.
 | `E` | Edit |
 | `A` | Automatic light while editing |
 | `⇧⌘E` | Export |
-| `Z` | Actual size |
+| `Z` | Actual size at the place under the cursor |
 | `K` | Keep zoom between photos |
 | `I` | Photo details and histogram |
 | `T` / `S` | Filmstrip / slideshow |

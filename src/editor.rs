@@ -9,6 +9,7 @@ use crate::decode;
 use crate::detail::{self, Fine};
 use crate::sky;
 use crate::upright;
+use crate::film::{self, Match};
 use crate::edit::{self, Base, Facts, Look, Shape, Show, WHOLE};
 use crate::kit;
 use crate::mac::Pixels;
@@ -63,6 +64,8 @@ enum Msg {
     Neutral(Option<[f32; 2]>),
     Zone(Option<Paint>, Zone),
     Auto(Box<Look>),
+    White(Option<[f32; 2]>),
+    Camera(Option<Arc<Match>>),
     Upright(Option<Shape>),
     Painted(Option<Paint>),
     Object(Option<Paint>, bool),
@@ -102,6 +105,10 @@ enum Order {
     Zone(Zone),
     /// Light that suits the photo.
     Auto(Look),
+    /// White balance by the whole photo.
+    White(bool),
+    /// Colors of the camera's own JPEG.
+    Camera,
     /// Perspective by the lines in the photo.
     Upright(Shape),
     Layer(Look, Swatch),
@@ -320,6 +327,8 @@ pub struct Editor {
     /// Display pixels per photo pixel; `None` is the whole photo.
     pub zoom: Option<f32>,
     pub pan: Vec2,
+    /// The Z key was pressed; the area with the photo knows where the cursor is.
+    pub jump: bool,
     past: Vec<Look>,
     future: Vec<Look>,
     /// The state the next undo returns to.
@@ -361,6 +370,7 @@ struct Level {
     /// The healed photo with sharpening and noise reduction, and what it was made with.
     tuned: Option<Base>,
     fine: Fine,
+    camera: Option<Arc<Match>>,
     /// Size against the full photo.
     scale: f32,
 }
@@ -369,7 +379,7 @@ impl Level {
     fn new(first: Base, full: [u32; 2]) -> Self {
         let long = |s: [f32; 2]| s[0].max(s[1]).max(1.0);
         let scale = long(first.size()) / long(full.map(|n| n as f32));
-        Self { first, now: None, healed: Vec::new(), modern: false, tuned: None, fine: Fine::default(), scale }
+        Self { first, now: None, healed: Vec::new(), modern: false, tuned: None, fine: Fine::default(), camera: None, scale }
     }
 
     fn healed(&self) -> &Base {
@@ -385,12 +395,17 @@ impl Level {
         let changed = self.heal(&look.spots, salt, found);
         // Grain is drawn over the finished picture.
         let f = Fine { grain: 0.0, size: 0.0, ..look.fine };
-        if !changed && f == self.fine {
+        if !changed && f == self.fine && look.camera == self.camera {
             return false;
         }
         self.fine = f;
+        self.camera = look.camera.clone();
         let b = self.healed();
-        let made = detail::apply(b.pixels(), &f, self.scale).map(|p| Base::new(p, b.facts));
+        let mut made = detail::apply(b.pixels(), &f, self.scale);
+        if let Some(m) = &self.camera {
+            film::repaint(made.get_or_insert_with(|| b.pixels().clone()), m);
+        }
+        let made = made.map(|p| Base::new(p, b.facts));
         let was = std::mem::replace(&mut self.tuned, made).is_some();
         changed || was || self.tuned.is_some()
     }
@@ -508,6 +523,11 @@ fn run(i: &Item, target: u32, todo: &Receiver<Order>, send: impl Fn(Msg) -> bool
                     send(Msg::Zone(made.ok().flatten(), z))
                 }
                 Order::Auto(l) => send(Msg::Auto(Box::new(sharp.base().auto(&l)))),
+                Order::White(raw) => send(Msg::White(sharp.base().auto_white(raw))),
+                Order::Camera => {
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| film::learn(sharp.first.pixels(), &decode::own_preview(i, 1200)?)));
+                    send(Msg::Camera(made.ok().flatten().map(Arc::new)))
+                }
                 Order::Upright(s) => {
                     let b = sharp.healed();
                     send(Msg::Upright(upright::upright(b.pixels(), facts.orientation, &s, b.size())))
@@ -625,6 +645,7 @@ impl Editor {
             seeking: false,
             zoom: None,
             pan: Vec2::ZERO,
+            jump: false,
             past: Vec::new(),
             future: Vec::new(),
             news: None,
@@ -640,6 +661,11 @@ impl Editor {
     /// Is a finished sharp picture on screen?
     pub fn done(&self) -> bool {
         self.failed || (self.after.is_some() && self.waits.is_none() && !self.seeking)
+    }
+
+    /// Can the picture the camera made be compared with the developed one?
+    pub fn has_camera(&self) -> bool {
+        self.is_raw() && self.item.ext != "dng"
     }
 
     pub fn is_raw(&self) -> bool {
@@ -947,6 +973,17 @@ impl Editor {
         let _ = self.jobs.send(Order::Auto(self.look.clone()));
     }
 
+    pub fn auto_white(&mut self) {
+        let _ = self.jobs.send(Order::White(self.is_raw()));
+    }
+
+    /// Colors as in the camera's own JPEG; pressed again they go away.
+    pub fn camera_colors(&mut self) {
+        if self.look.camera.take().is_none() {
+            let _ = self.jobs.send(Order::Camera);
+        }
+    }
+
     /// Leveling by hand is undone, the lines decide.
     pub fn upright(&mut self) {
         if self.look.shape.angle != 0.0 {
@@ -1047,14 +1084,11 @@ impl Editor {
                 Msg::Ready(r) if r.part.is_some() => part = Some(r),
                 Msg::Ready(r) => whole = Some(r),
                 Msg::Picked(s) => self.got_color(s),
-                Msg::Neutral(Some(w)) => {
-                    if self.is_raw() && self.photo.is_some_and(|p| p.facts.white.is_some()) {
-                        self.look.white = Some(w);
-                        (self.look.temperature, self.look.tint) = (0.0, 0.0);
-                    } else {
-                        [self.look.temperature, self.look.tint] = w;
-                    }
+                Msg::Neutral(Some(w)) | Msg::White(Some(w)) => {
+                    let kelvins = self.is_raw() && self.photo.is_some_and(|p| p.facts.white.is_some());
+                    self.look.set_white(w, kelvins);
                 }
+                Msg::White(None) => self.news = Some(tr("The light can't be judged from this photo, pick a gray place").into()),
                 Msg::Zone(found, z) => {
                     self.seeking = false;
                     match (found, z) {
@@ -1074,7 +1108,10 @@ impl Editor {
                     let to = &mut self.look;
                     (to.exposure, to.contrast, to.highlights) = (l.exposure, l.contrast, l.highlights);
                     (to.shadows, to.whites, to.blacks) = (l.shadows, l.whites, l.blacks);
+                    to.vibrance = l.vibrance;
                 }
+                Msg::Camera(Some(m)) => self.look.camera = Some(m),
+                Msg::Camera(None) => self.news = Some(tr("This photo has no usable picture from the camera").into()),
                 Msg::Upright(Some(s)) => {
                     let to = &mut self.look.shape;
                     if (s.rotate, s.persp_h, s.persp_v) == (0.0, 0.0, 0.0) {
@@ -1253,8 +1290,7 @@ impl Editor {
                 self.compare = !self.compare;
             }
             if hit(Key::Z) && self.tool != Tool::Crop {
-                self.pan = Vec2::ZERO;
-                self.zoom = if self.zoom.is_some() { None } else { Some(1.0) };
+                self.jump = true;
             }
             if (hit(Key::Backspace) || hit(Key::Delete))
                 && let Some(n) = self.spot
@@ -1290,9 +1326,7 @@ impl Editor {
 
 /// Automatic light for a photo that is not open; the rest of its edits stays.
 pub fn auto_look(i: &Item, old: &Look) -> Option<Look> {
-    let d = std::panic::catch_unwind(|| decode::system(i, 1200, None, &|| true)).ok()??;
-    let facts = Facts { orientation: d.turn.max(1), ..settings::facts(i, true) };
-    let l = Base::new(d.px, facts).auto(old);
+    let l = closed(i, old)?.auto(old);
     Some(Look {
         exposure: l.exposure,
         contrast: l.contrast,
@@ -1300,8 +1334,29 @@ pub fn auto_look(i: &Item, old: &Look) -> Option<Look> {
         shadows: l.shadows,
         whites: l.whites,
         blacks: l.blacks,
+        vibrance: l.vibrance,
         ..old.clone()
     })
+}
+
+/// Automatic white balance for a photo that is not open.
+pub fn auto_white(i: &Item, old: &Look) -> Option<Look> {
+    let b = closed(i, old)?;
+    let raw = i.kind == decode::Kind::Raw;
+    let mut l = old.clone();
+    l.set_white(b.auto_white(raw)?, raw && b.facts.white.is_some());
+    Some(l)
+}
+
+/// Smaller pixels of a photo that is not open, as the edits get them.
+fn closed(i: &Item, old: &Look) -> Option<Base> {
+    let d = std::panic::catch_unwind(|| decode::system(i, 1200, None, &|| true)).ok()??;
+    let facts = Facts { orientation: d.turn.max(1), ..settings::facts(i, true) };
+    let mut px = d.px;
+    if let Some(m) = &old.camera {
+        film::repaint(&mut px, m);
+    }
+    Some(Base::new(px, facts))
 }
 
 // ---------------------------------------------------------------- window
@@ -1475,6 +1530,20 @@ pub fn demo(e: &mut Editor, scene: &str) {
         }
         "crop" => e.take(Tool::Crop),
         "zoom" => e.zoom = Some(1.0),
+        "camera" => {
+            e.look = Look::default();
+            e.camera_colors();
+        }
+        "white" => {
+            (e.prefs.tab, e.prefs.picked) = (Tab::Color, false);
+            e.look = Look::default();
+            e.auto_white();
+            e.auto_light();
+        }
+        "film" => {
+            e.prefs.tab = Tab::Looks;
+            e.look = Look { film: Some(crate::film::Film { name: "Warm fade".into(), strength: 1.0 }), ..Look::default() };
+        }
         _ => e.compare = true,
     }
 }

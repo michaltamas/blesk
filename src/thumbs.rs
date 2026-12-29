@@ -406,7 +406,7 @@ fn plain(
         && let Some(p) = Source::from_path(f).and_then(|s| s.thumbnail(px)?.pixels(None))
     {
         let full = p.size.map(|n| n as u32);
-        return Some(Decoded { px: p, full, soft: false, meta: None, turn: 0 });
+        return Some(Decoded { px: p, full, soft: false, meta: None, turn: 0, own: item.kind == decode::Kind::Raw && item.ext != "dng" });
     }
     decode::saved(item, px, cache).or_else(|| {
         disk::in_turn(item.remote, urgent, || {

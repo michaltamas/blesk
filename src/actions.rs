@@ -28,7 +28,7 @@ pub enum Outcome {
     Cards(Vec<PathBuf>),
     Grouped(u64, std::collections::HashMap<u64, crate::similar::Place>),
     /// Estimated sharpness of a photo.
-    Measured(u64, f32),
+    Measured(u64, crate::similar::Seen),
     /// The picture with marks and which photo it is for.
     Marked((u64, u64, crate::compare::Marked), Option<crate::mac::Pixels>),
     Surveyed(PathBuf, Result<crate::import::Survey, String>),
@@ -80,6 +80,9 @@ pub enum Act {
     Words,
     Wear(Arc<crate::presets::Preset>),
     AutoLight,
+    AutoWhite,
+    /// Colors of the camera's own JPEG.
+    CameraColors,
     /// Keeps zoom between photos.
     Hold,
     /// Photos side by side.
@@ -259,12 +262,12 @@ fn has_own_bin(path: &std::path::Path) -> bool {
 
 /// Edits that make sense on another photo too: without crop, layers and repairs.
 pub fn portable(l: &Look) -> Look {
-    Look { shape: Default::default(), locals: Arc::default(), spots: Arc::default(), ..l.clone() }
+    Look { shape: Default::default(), locals: Arc::default(), spots: Arc::default(), camera: None, ..l.clone() }
 }
 
 /// Pastes the copied edits; the photo keeps its own crop, layers and repairs.
 pub fn pasted(from: &Look, onto: &Look, raw: bool) -> Look {
-    let mut l = Look { shape: onto.shape, locals: onto.locals.clone(), spots: onto.spots.clone(), ..from.clone() };
+    let mut l = Look { shape: onto.shape, locals: onto.locals.clone(), spots: onto.spots.clone(), camera: onto.camera.clone(), ..from.clone() };
     if !raw {
         l.white = None;
     }
@@ -274,6 +277,8 @@ pub fn pasted(from: &Look, onto: &Look, raw: bool) -> Look {
 /// Looks that go on any number of photos right from the menu.
 fn quick_looks(ui: &mut egui::Ui, a: &mut Option<Act>) {
     row(ui, a, tr("Adjust light automatically"), "", Act::AutoLight);
+    row(ui, a, tr("Balance white automatically"), "", Act::AutoWhite);
+    row(ui, a, tr("Colors from the camera"), "", Act::CameraColors);
     ui.menu_button(tr("Presets"), |ui| {
         let ctx = ui.ctx().clone();
         let all = crate::presets::all(move || ctx.request_repaint());
@@ -438,10 +443,16 @@ impl App {
         if let Some(g) = self.groups.remove(&old.id) {
             self.groups.insert(new.id, g);
         }
+        if let Some(s) = self.seen.remove(&old.id) {
+            self.seen.insert(new.id, s);
+        }
+        if self.shut.remove(&old.id) {
+            self.shut.insert(new.id);
+        }
         if let Some(c) = &mut self.compare {
             c.items.iter_mut().filter(|i| i.id == old.id).for_each(|i| *i = new.clone());
-            if let Some(s) = c.sharp.remove(&old.id) {
-                c.sharp.insert(new.id, s);
+            if let Some(s) = c.seen.remove(&old.id) {
+                c.seen.insert(new.id, s);
             }
         }
         if self.picked.remove(&old.id) {
@@ -727,16 +738,33 @@ impl App {
             }
             (Act::Words, _) => self.ask_words(many),
             (Act::Export, _) => self.ask_export(many, None),
-            (Act::AutoLight, _) => {
-                self.say(tr("Adjusting light…"));
+            (act @ (Act::AutoLight | Act::AutoWhite), _) => {
+                let white = matches!(act, Act::AutoWhite);
+                self.say(if white { tr("Balancing white…") } else { tr("Adjusting light…") });
                 self.in_background(ctx, move || {
                     let photos: Vec<_> = many.into_iter().filter(|i| i.kind != Kind::Video).collect();
                     let made = crate::kit::spread(&photos, |i| {
                         let old = settings::of(i).look.clone();
-                        Some((i.clone(), crate::editor::auto_look(i, &old)?)).filter(|(_, l)| *l != old)
+                        let new = if white { crate::editor::auto_white(i, &old) } else { crate::editor::auto_look(i, &old) };
+                        Some((i.clone(), new?)).filter(|(_, l)| *l != old)
                     });
                     let list: Vec<_> = made.into_iter().flatten().collect();
-                    let text = trf("Light adjusted: {}", &[&lang::count(list.len(), "photo|photos")]);
+                    let n = lang::count(list.len(), "photo|photos");
+                    let text = if white { trf("White balanced: {}", &[&n]) } else { trf("Light adjusted: {}", &[&n]) };
+                    Outcome::Looks(list, text)
+                });
+            }
+            (Act::CameraColors, _) => {
+                self.say(tr("Taking colors from the camera…"));
+                self.in_background(ctx, move || {
+                    let photos: Vec<_> = many.into_iter().filter(|i| i.kind == Kind::Raw).collect();
+                    let made = crate::kit::spread(&photos, |i| {
+                        let old = settings::of(i).look.clone();
+                        let camera = std::panic::catch_unwind(|| crate::film::camera(i)).ok()??;
+                        Some((i.clone(), Look { camera: Some(Arc::new(camera)), ..old.clone() })).filter(|(_, l)| *l != old)
+                    });
+                    let list: Vec<_> = made.into_iter().flatten().collect();
+                    let text = trf("Colors from the camera: {}", &[&lang::count(list.len(), "photo|photos")]);
                     Outcome::Looks(list, text)
                 });
             }

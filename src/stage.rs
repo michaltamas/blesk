@@ -242,8 +242,9 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, area: Rect, meanwhile: Option<(eg
     let busy = egui::Popup::is_any_open(ui.ctx());
     let space = ui.input(|i| i.key_down(Key::Space)) && !ui.ctx().egui_wants_keyboard_input();
     let hand = e.tool == Tool::Hand || (space && e.tool != Tool::Crop);
+    let jump = std::mem::take(&mut e.jump);
     if e.tool != Tool::Crop && !busy {
-        zoom(ui, e, &resp, area, fit, hand);
+        zoom(ui, e, &resp, area, fit, hand, jump);
     }
     // The photo cannot be dragged away from the area.
     let shown = full * e.zoom.unwrap_or(fit) / ppp;
@@ -333,8 +334,8 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, area: Rect, meanwhile: Option<(eg
     }
 }
 
-/// Wheel and pinch zoom towards the place under the cursor, two fingers and the hand move.
-fn zoom(ui: &egui::Ui, e: &mut Editor, resp: &Response, area: Rect, fit: f32, hand: bool) {
+/// Wheel, pinch, double-click and the Z key (`jump`) zoom towards the place under the cursor, two fingers and the hand move.
+fn zoom(ui: &egui::Ui, e: &mut Editor, resp: &Response, area: Rect, fit: f32, hand: bool, jump: bool) {
     let now = e.zoom.unwrap_or(fit);
     let mut to = now;
     let center = area.center();
@@ -360,6 +361,8 @@ fn zoom(ui: &egui::Ui, e: &mut Editor, resp: &Response, area: Rect, fit: f32, ha
     if hand && resp.double_clicked() {
         to = if e.zoom.is_some() { 0.0 } else { 1.0 };
         at = resp.interact_pointer_pos().map_or(at, |q| q - center);
+    } else if jump {
+        to = if e.zoom.is_some() { 0.0 } else { 1.0 };
     }
     if to != now {
         let to = to.min(MAX_ZOOM.max(fit));

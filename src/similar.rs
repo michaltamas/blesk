@@ -3,7 +3,7 @@
 
 use crate::mac::Pixels;
 use crate::scan::{Item, natural};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Side of the gray version; the middle is compared with the other photo slightly moved in all directions.
@@ -171,6 +171,109 @@ pub fn sharpness(px: &Pixels) -> f32 {
     v[..top].iter().sum::<f32>() / top as f32
 }
 
+/// A face in the photo: its middle and width as parts of the longer side, and how open the wider eye is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    pub at: [f32; 2],
+    pub wide: f32,
+    pub open: f32,
+}
+
+/// What decides which shot of a group is the best.
+#[derive(Clone, Default, Debug)]
+pub struct Seen {
+    pub sharp: f32,
+    /// Sharpness around the eyes; zero when there are none.
+    pub eyes: f32,
+    pub faces: Vec<Look>,
+}
+
+/// Below this the eyes are closed or look down.
+const CLOSED: f32 = 0.1;
+
+pub fn see(px: &Pixels) -> Seen {
+    let faces = faces(px);
+    let [w, h] = px.size;
+    // The largest face is what the photo is about, others only when they are nearly as large.
+    let top = faces.iter().map(|f| f.0.wide).fold(0.0, f32::max);
+    let near = |f: &&(Look, Vec<[f32; 4]>)| f.0.wide > top * 0.6;
+    let eyes: Vec<f32> = faces
+        .iter()
+        .filter(near)
+        .flat_map(|f| &f.1)
+        .map(|e| {
+            let (dx, dy) = ((e[2] - e[0]) * 0.3, (e[3] - e[1]) * 0.8 + 0.002);
+            let cut = |v: f32, n: usize| (v.clamp(0.0, 1.0) * n as f32) as usize;
+            edges(px, [cut(e[0] - dx, w), cut(e[1] - dy, h), cut(e[2] + dx, w), cut(e[3] + dy, h)])
+        })
+        .collect();
+    Seen {
+        sharp: sharpness(px),
+        eyes: if eyes.is_empty() { 0.0 } else { eyes.iter().sum::<f32>() / eyes.len() as f32 },
+        faces: faces.into_iter().map(|f| f.0).collect(),
+    }
+}
+
+/// Faces large enough to tell something about their eyes, and boxes of the eyes.
+fn faces(px: &Pixels) -> Vec<(Look, Vec<[f32; 4]>)> {
+    let [w, h] = px.size.map(|n| n as f32);
+    let long = w.max(h);
+    crate::mac::faces(px)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.sure > 0.5 && !f.eyes.is_empty())
+        .map(|f| {
+            let a = f.area;
+            let at = [(a[0] + a[2]) * 0.5 * w / long, (a[1] + a[3]) * 0.5 * h / long];
+            let open = f.eyes.iter().map(|e| e.1).fold(0.0, f32::max);
+            (Look { at, wide: (a[2] - a[0]) * w / long, open }, f.eyes.iter().map(|e| e.0).collect())
+        })
+        .filter(|(f, _)| f.wide >= 0.042 && f.wide * long >= 60.0)
+        .collect()
+}
+
+/// Mean strength of edges in a part of the picture.
+fn edges(px: &Pixels, [x0, y0, x1, y1]: [usize; 4]) -> f32 {
+    let [w, h] = px.size;
+    let y = |i: usize| px.px[i].g() as f32;
+    let (mut sum, mut n) = (0.0f32, 0u32);
+    for r in y0.max(1)..y1.min(h - 1) {
+        for c in x0.max(1)..x1.min(w - 1) {
+            let i = r * w + c;
+            sum += (4.0 * y(i) - y(i - 1) - y(i + 1) - y(i - w) - y(i + w)).abs();
+            n += 1;
+        }
+    }
+    sum / n.max(1) as f32
+}
+
+/// Shots of one group where someone has closed eyes that are open in another shot. Some people have narrow eyes
+/// or squint when they laugh; without a better shot of the same face nothing is said.
+pub fn closed(group: &[(u64, &Seen)]) -> HashSet<u64> {
+    let same = |a: &Look, b: &Look| {
+        let k = a.wide / b.wide;
+        (0.6..1.7).contains(&k) && (a.at[0] - b.at[0]).hypot(a.at[1] - b.at[1]) < a.wide.max(b.wide) * 1.3
+    };
+    let shut = |id: u64, f: &Look| {
+        f.open < CLOSED
+            && group.iter().filter(|g| g.0 != id).any(|g| g.1.faces.iter().any(|o| same(f, o) && o.open > (f.open * 1.8).max(0.14)))
+    };
+    group.iter().filter(|g| g.1.faces.iter().any(|f| shut(g.0, f))).map(|g| g.0).collect()
+}
+
+/// The clearly best shot: open eyes go first, then sharpness, on the eyes when every shot has them.
+/// Also says whether faces took part in it.
+pub fn best(group: &[(u64, &Seen)]) -> Option<(u64, bool)> {
+    let shut = closed(group);
+    let open: Vec<_> = group.iter().filter(|g| !shut.contains(&g.0)).collect();
+    let eyes = !open.is_empty() && open.iter().all(|g| g.1.eyes > 0.0);
+    match open[..] {
+        // All the others have closed eyes.
+        [one] if group.len() > 1 => Some((one.0, true)),
+        _ => sharpest(open.iter().map(|g| (g.0, if eyes { g.1.eyes } else { g.1.sharp }))).map(|id| (id, eyes || !shut.is_empty())),
+    }
+}
+
 /// The photo that is clearly sharper than all the others.
 pub fn sharpest(all: impl Iterator<Item = (u64, f32)>) -> Option<u64> {
     let mut v: Vec<_> = all.collect();
@@ -289,5 +392,96 @@ mod tests {
         let mut g: Vec<_> = groups(shots).into_values().filter(|p| p.at == 0).map(|p| p.of).collect();
         g.sort();
         println!("groups {g:?} in {:.1?}", t.elapsed());
+    }
+
+    #[test]
+    fn closed_eyes_need_a_better_shot() {
+        let one = |x: f32, open: f32| Look { at: [x, 0.3], wide: 0.1, open };
+        let shot = |faces: &[Look], eyes: f32| Seen { sharp: 5.0, eyes, faces: faces.to_vec() };
+        let (a, b, c) = (shot(&[one(0.3, 0.05), one(0.7, 0.3)], 9.0), shot(&[one(0.32, 0.25), one(0.7, 0.3)], 6.0), shot(&[one(0.3, 0.24), one(0.71, 0.28)], 7.0));
+        let all = [(1, &a), (2, &b), (3, &c)];
+        assert_eq!(closed(&all), HashSet::from([1]));
+        assert_eq!(best(&all), Some((3, true)));
+        assert_eq!(best(&all[..2]), Some((2, true)));
+        // Someone with narrow eyes, or a face elsewhere.
+        assert!(closed(&[(1, &a), (2, &shot(&[one(0.3, 0.09)], 1.0))]).is_empty());
+        assert!(closed(&[(1, &a), (2, &shot(&[one(0.6, 0.3)], 1.0))]).is_empty());
+        // Without faces it is the plain sharpness.
+        let (d, e) = (Seen { sharp: 9.0, ..Seen::default() }, Seen { sharp: 5.0, ..Seen::default() });
+        assert_eq!((best(&[(1, &d), (2, &e)]), best(&[(1, &d)]), best(&[])), (Some((1, false)), None, None));
+    }
+
+    /// Which shots of real groups get marked; the same variables as below.
+    #[test]
+    #[ignore]
+    fn closed_in_real_groups() {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT").unwrap());
+        let l = crate::scan::list(std::path::Path::new(&std::env::var_os("RAWS").unwrap())).unwrap();
+        let some: Vec<_> = l.items.iter().filter(|i| i.kind == crate::decode::Kind::Raw).cloned().collect();
+        let shots: Vec<Shot> = crate::kit::spread(&some, |i| {
+            let (px, _) = crate::thumbs::make(i, crate::thumbs::Tier::Mini, None, false, &|| true)?;
+            Some(Shot { item: i.clone(), taken: crate::decode::meta(i)?.taken, print: Arc::new(Print::new(&px)) })
+        }).into_iter().flatten().collect();
+        let places = groups(shots);
+        let near: Vec<_> = some.iter().filter(|i| places.contains_key(&i.id)).cloned().collect();
+        let t = std::time::Instant::now();
+        let seen: HashMap<u64, Seen> = crate::kit::spread(&near, |i| Some((i.id, see(&crate::decode::quick(i, 1600, None, &|| true)?.px)))).into_iter().flatten().collect();
+        println!("{} of {} photos in {:.1?}", seen.len(), some.len(), t.elapsed());
+        let mut by: std::collections::BTreeMap<u32, Vec<&Arc<Item>>> = Default::default();
+        near.iter().for_each(|i| by.entry(places[&i.id].group).or_default().push(i));
+        for (n, g) in &by {
+            let list: Vec<_> = g.iter().filter_map(|i| Some((i.id, seen.get(&i.id)?))).collect();
+            let shut = closed(&list);
+            if list.iter().all(|x| x.1.faces.is_empty()) { continue; }
+            let best = best(&list);
+            println!("{n}: {}", g.iter().map(|i| format!("{}{}{}", i.name, if shut.contains(&i.id) { "-CLOSED" } else { "" }, if best.is_some_and(|b| b.0 == i.id) { "-best" } else { "" })).collect::<Vec<_>>().join(" "));
+            for i in g.iter().filter(|_| !shut.is_empty()) {
+                let d = crate::decode::quick(i, 1600, None, &|| true).unwrap();
+                let rgba: Vec<u8> = d.px.px.iter().flat_map(|c| c.to_array()).collect();
+                for f in seen[&i.id].faces.iter().filter(|f| f.open < CLOSED && shut.contains(&i.id)) {
+                    let [w, h] = d.px.size;
+                    let k = w.max(h) as f32;
+                    let cut = |v: f32, n: usize| (v * k).clamp(0.0, n as f32) as usize;
+                    let (x0, x1) = (cut(f.at[0] - f.wide * 0.6, w), cut(f.at[0] + f.wide * 0.6, w));
+                    let (y0, y1) = (cut(f.at[1] - f.wide * 0.6, h), cut(f.at[1] + f.wide * 0.6, h));
+                    let rgba: Vec<u8> = (y0..y1).flat_map(|y| d.px.px[y * w + x0..y * w + x1].iter().flat_map(|c| c.to_array())).collect();
+                    image::save_buffer(out.join(format!("face-{}-{:.0}.png", i.name, f.open * 100.0)), &rgba, (x1 - x0) as u32, (y1 - y0) as u32, image::ColorType::Rgba8).unwrap();
+                }
+                let mark = if shut.contains(&i.id) { "closed" } else if best.is_some_and(|b| b.0 == i.id) { "best" } else { "open" };
+                image::save_buffer(out.join(format!("g{n:03}-{}-{mark}.png", i.name)), &rgba, d.px.size[0] as u32, d.px.size[1] as u32, image::ColorType::Rgba8).unwrap();
+            }
+        }
+    }
+
+    /// On real photos: `RAWS=<folder> OUT=<folder> cargo test --release eyes_of_real -- --ignored --nocapture`. Only reads.
+    #[test]
+    #[ignore]
+    fn eyes_of_real_photos() {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT").unwrap());
+        let l = crate::scan::list(std::path::Path::new(&std::env::var_os("RAWS").unwrap())).unwrap();
+        let some: Vec<_> = l.items.iter().filter(|i| i.kind == crate::decode::Kind::Image).cloned().collect();
+        let t = std::time::Instant::now();
+        let made = crate::kit::spread(&some, |i| {
+            let d = crate::decode::system(i, 2400, None, &|| true)?;
+            let t = std::time::Instant::now();
+            let f = crate::mac::faces(&d.px)?;
+            let t = t.elapsed().as_millis();
+            let mut lines = Vec::new();
+            for (n, f) in f.iter().enumerate() {
+                let [w, h] = d.px.size.map(|n| n as f32);
+                let wide = (f.area[2] - f.area[0]) * w;
+                let open: Vec<_> = f.eyes.iter().map(|e| (e.1 * 100.0).round()).collect();
+                lines.push(format!("{} {n} width {wide:.0} sure {:.2} open {open:?} {t} ms", i.name, f.sure));
+                if wide < 50.0 { continue; }
+                let (x0, y0) = ((f.area[0] * w).max(0.0) as usize, (f.area[1] * h).max(0.0) as usize);
+                let (x1, y1) = (((f.area[2] * w) as usize).min(d.px.size[0]), ((f.area[3] * h) as usize).min(d.px.size[1]));
+                let rgba: Vec<u8> = (y0..y1).flat_map(|y| (x0..x1).flat_map(move |x| [x, y])).collect::<Vec<_>>().as_chunks::<2>().0.iter().flat_map(|[x, y]| d.px.px[y * d.px.size[0] + x].to_array()).collect();
+                let least = f.eyes.iter().map(|e| e.1).fold(9.0, f32::min);
+                image::save_buffer(out.join(format!("{:03}-{}-{n}.png", (least * 100.0) as u32, i.name)), &rgba, (x1 - x0) as u32, (y1 - y0) as u32, image::ColorType::Rgba8).unwrap();
+            }
+            Some(lines)
+        });
+        made.into_iter().flatten().flatten().for_each(|l| println!("{l}"));
+        println!("{} photos in {:.0?}", some.len(), t.elapsed());
     }
 }

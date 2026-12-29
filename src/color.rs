@@ -190,20 +190,23 @@ pub struct Cube(Vec<Rgb>);
 
 impl Cube {
     fn new(all: &[Swatch]) -> Self {
+        Self::made(|c| {
+            let from = hsv(c);
+            let to = all.iter().fold(from, |c, s| s.apply(c));
+            if to == from { c } else { from_hsv(to) }
+        })
+    }
+
+    /// A table of any change of colors.
+    pub fn made(change: impl Fn(Rgb) -> Rgb) -> Self {
         let at = |i: usize| i as f32 / (N - 1) as f32;
         let mut v = Vec::with_capacity(N * N * N);
         for b in 0..N {
             for g in 0..N {
                 for r in 0..N {
                     let c = [at(r), at(g), at(b)];
-                    let from = hsv(c);
-                    let to = all.iter().fold(from, |c, s| s.apply(c));
-                    v.push(if to == from {
-                        [0.0; 3]
-                    } else {
-                        let n = from_hsv(to);
-                        std::array::from_fn(|i| n[i] - c[i])
-                    });
+                    let n = change(c);
+                    v.push(std::array::from_fn(|i| n[i] - c[i]));
                 }
             }
         }
