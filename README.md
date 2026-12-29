@@ -9,8 +9,12 @@ A fast photo browser for macOS, RAW files included. *Blesk* is Slovak for "light
 - **Opens at once.** The preview stored inside a photo is shown first, the full-quality picture replaces it as soon as it is ready. Neighboring photos are prepared ahead.
 - **RAW and common formats.** JPG, HEIC, PNG, TIFF, WebP and RAW files from most cameras (ARW, CR2, CR3, NEF, RAF, DNG, ORF, RW2 and others). RAW files are developed by macOS, so support for a particular camera depends on the system.
 - **RAW + JPG as one photo.** Files with the same name are shown, rated, renamed and deleted together. Can be turned off.
-- **Quick culling.** `P` keeps, `X` rejects, `1`–`5` give stars. Rejected photos can be cleared away at once.
-- **Editing that can always be taken back.** Light, color, curves, crop, layers with masks and retouching. The picture itself is never rewritten, only its settings are saved: for RAW files to an XMP file next to the photo, for JPG, TIFF, DNG and PNG into the metadata of the file.
+- **Quick culling.** `P` keeps, `X` rejects, `1`–`5` give stars and `6`–`9` color labels that Lightroom reads too. Rejected photos can be cleared away at once.
+- **Import from a card.** Copies photos and videos into folders by date, at the same time to a second disk as a backup. Every copy is read back and compared with the original. Nothing is overwritten and the card is never changed.
+- **Similar shots and comparison.** Bursts and repeated shots are joined together, `C` shows up to four of them side by side with a common zoom. Off by default, so it costs nothing until you turn it on.
+- **Removing and moving things.** Paint over a thing or click it and Blesk fills the place from its surroundings, on your Mac and without any cloud. A thing can also be moved elsewhere or duplicated. Selecting by a click needs macOS 14. For larger things you can download a better fill (217 MB, once), the [LaMa](https://github.com/advimman/lama) model that then runs without the internet.
+- **Focus point.** `F` shows where the camera focused (Sony, Canon, Nikon, Fujifilm RAF) together with the sharp places.
+- **Editing that can always be taken back.** Light, color, curves, crop, layers with masks and retouching. A click makes a layer only for a person or a thing (macOS 14). The picture itself is never rewritten, only its settings are saved: for RAW files to an XMP file next to the photo, for JPG, TIFF, DNG and PNG into the metadata of the file.
 - **Undo.** `⌘Z` takes back ratings, marks, renaming and moving to the Trash.
 - **Network disks.** Reads as little as possible and remembers what it has seen.
 - **Languages.** English, Slovak, Czech and German.
@@ -51,6 +55,10 @@ Press `?` in the app for the whole list.
 | `⌘` or `⇧` + click, `⌘A` | Select more photos |
 | `0`–`5` | Rating |
 | `P` / `X` / `U` | Keep / reject / clear the mark |
+| `6`–`9` | Color label |
+| `C` | Compare side by side |
+| `F` / `J` | Mark sharp places and the focus point / overexposure and black |
+| `⌘I` | Import from a card |
 | `⌘Z` | Undo |
 | `⌘⌫` | Move to Trash |
 | `E` | Edit |
@@ -64,6 +72,14 @@ Press `?` in the app for the whole list.
 - A disk without Trash (some network disks) deletes permanently. Blesk always asks first, unless you tick “Don't ask again until I quit Blesk”. Such files can't be returned.
 - Keep and reject marks are stored only in Blesk, other programs don't see them.
 - Masks that Lightroom selected by AI or by color are not drawn, but they stay in the photo's settings.
+
+## Third-party model
+
+The better fill is not a part of the app, it is downloaded only when you ask for it: [LaMa](https://github.com/advimman/lama) by its authors, converted to Core ML by [john-rocky](https://github.com/john-rocky/CoreML-Models), under the Apache License 2.0. The download is checked against a known checksum.
+
+## Code from others
+
+Reading of the focus points is based on [PixelLoupe](https://github.com/twlatl/PixelLoupe) by Ted Lee, [MIT](package/licenses/PixelLoupe.txt).
 
 ## Development
 

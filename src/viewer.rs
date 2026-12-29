@@ -6,6 +6,7 @@ use crate::app::App;
 use crate::decode::Kind;
 use crate::editor::{self, Editor, End};
 use crate::rating::Flag;
+use crate::compare::Marked;
 use crate::kit::{self, ACCENT, Icon, TEXT, WEAK, icon_button};
 use crate::thumbs::Tier;
 use eframe::egui::{
@@ -48,6 +49,9 @@ pub struct Viewer {
     rated: Option<Instant>,
     /// The last decision to keep or reject.
     flagged: Option<(Instant, Flag)>,
+    labelled: Option<Instant>,
+    /// What is marked on the photo.
+    pub mark: Option<Marked>,
     /// Zoom stays when moving to another photo.
     hold: bool,
     editor: Option<Box<Editor>>,
@@ -87,6 +91,8 @@ impl Viewer {
             fresh: true,
             rated: None,
             flagged: None,
+            labelled: None,
+            mark: None,
             hold: false,
             editor: None,
             edit: None,
@@ -112,7 +118,7 @@ impl Viewer {
         if to != self.index {
             self.dir = if to > self.index { 1 } else { -1 };
             self.index = to;
-            self.rated = None;
+            (self.rated, self.labelled) = (None, None);
             if !self.hold || self.slides.is_some() {
                 self.zoom = None;
                 self.pan = Vec2::ZERO;
@@ -293,6 +299,11 @@ impl App {
             if i.key_pressed(Key::K) {
                 act = Some(Act::Hold);
             }
+            for (k, m) in [(Key::F, Marked::Focus), (Key::J, Marked::Lost)] {
+                if i.key_pressed(k) && !i.modifiers.command {
+                    act = Some(Act::Mark(m));
+                }
+            }
             if i.key_pressed(Key::S) {
                 act = Some(Act::Slides);
             }
@@ -437,6 +448,12 @@ impl App {
                 ctx.request_repaint();
                 return;
             }
+            Some(Act::Compare) => {
+                self.viewer = Some(v);
+                self.start_compare(&ctx, &item);
+                ctx.request_repaint();
+                return;
+            }
             // Sorting and filtering change the list, the photo must be open meanwhile.
             Some(Act::Sort(s)) => {
                 self.viewer = Some(v);
@@ -455,6 +472,9 @@ impl App {
                 return;
             }
             Some(a) => {
+                if matches!(a, Act::Label(_)) {
+                    v.labelled = Some(Instant::now());
+                }
                 self.perform(&ctx, &item, a, Some(&mut v));
                 ctx.request_repaint();
             }
@@ -528,6 +548,17 @@ impl App {
             loading |= !s.sharp || (full && !s.full_done);
         }
 
+        if let Some((key, px)) = self.new_marks.take() {
+            let tex = px.map(|p| ctx.load_texture("m", egui::ColorImage::new(p.size, p.px), egui::TextureOptions::LINEAR));
+            self.marks = Some((key, tex));
+        }
+        if let Some(m) = v.mark
+            && !loading
+            && let Some(tex) = self.marks_for(&ctx, &item, m)
+        {
+            p.image(tex, photo, kit::FULL_UV, Color32::WHITE);
+        }
+
         // ---------------------------------------------------- loading
         let near: Vec<_> = neighbours(v.index, v.dir, self.loader.ahead, total)
             .into_iter()
@@ -550,7 +581,7 @@ impl App {
             p.rect_filled(head, 0.0, Color32::from_black_alpha((150.0 * show) as u8));
             let mut kid = ui.new_child(UiBuilder::new().max_rect(head.shrink2(vec2(8.0, 7.0))));
             kid.multiply_opacity(show);
-            let (mut back, mut rate) = (false, None);
+            let (mut back, mut rate, mut label) = (false, None, None);
             kid.horizontal(|ui| {
                 back = icon_button(ui, Icon::Back, tr("Back to the browser (Esc)"), false, true).clicked();
                 if icon_button(ui, Icon::Info, tr("Photo details (I)"), v.info, true).clicked() {
@@ -569,12 +600,17 @@ impl App {
                 ui.label(egui::RichText::new(place).color(WEAK));
                 ui.add_space(8.0);
                 rate = kit::star_buttons(ui, self.stars_of(&item));
+                ui.add_space(6.0);
+                label = kit::label_buttons(ui, self.label_of(&item));
                 if self.unsaved {
                     ui.label(egui::RichText::new(tr("The rating couldn't be saved to disk")).color(ACCENT));
                 }
             });
             if let Some(n) = rate {
                 self.rate(&[item.clone()], n);
+            }
+            if let Some(n) = label {
+                self.label(&[item.clone()], n);
             }
             if back {
                 self.viewer = Some(v);
@@ -591,6 +627,16 @@ impl App {
                 ctx.request_repaint();
             } else {
                 v.rated = None;
+            }
+        }
+        if let Some(t) = v.labelled {
+            let left = 1.1 - t.elapsed().as_secs_f32();
+            if left > 0.0 {
+                let c = pos2(whole.center().x, whole.bottom() - strip_h * was - 70.0);
+                paint_label(ui.painter(), c, self.label_of(&item), (left * 4.0).min(1.0));
+                ctx.request_repaint();
+            } else {
+                v.labelled = None;
             }
         }
         if let Some((t, f)) = v.flagged {
@@ -688,6 +734,7 @@ impl App {
                 let s = (h / 9.0).min(12.0);
                 kit::star_tag(&p, pic.left_bottom() + vec2(2.0, -2.0), self.stars_of(&item), s);
             }
+            kit::label_strip(&p, pic, self.label_of(&item), 3.0);
             kit::flag_tag(&p, pic, self.ratings.flag(&item.path), (h / 6.0).clamp(8.0, 18.0));
             if here {
                 p.rect_stroke(r.expand(2.5), 3.0, Stroke::new(2.0, ACCENT), StrokeKind::Middle);
@@ -789,6 +836,16 @@ fn paint_rating(p: &egui::Painter, c: Pos2, n: u8, alpha: f32) {
     }
 }
 
+fn paint_label(p: &egui::Painter, c: Pos2, n: u8, alpha: f32) {
+    let r = Rect::from_center_size(c, vec2(5.0 * 34.0 + 28.0, 52.0));
+    p.rect_filled(r, 10.0, Color32::from_black_alpha((180.0 * alpha) as u8));
+    for (i, color) in kit::LABELS.into_iter().enumerate() {
+        let on = i + 1 == n as usize;
+        let color = if on { color } else { Color32::from_gray(80) };
+        p.circle_filled(c + vec2((i as f32 - 2.0) * 34.0, 0.0), if on { 12.0 } else { 6.0 }, color.gamma_multiply(alpha));
+    }
+}
+
 fn paint_decision(p: &egui::Painter, c: Pos2, f: Flag, alpha: f32) {
     let (text, color) = match f {
         Flag::Kept => (tr("Kept##one"), kit::KEPT),
@@ -801,7 +858,7 @@ fn paint_decision(p: &egui::Painter, c: Pos2, f: Flag, alpha: f32) {
     p.galley(r.center() - g.size() * 0.5, g, color);
 }
 
-fn exposure(s: f64) -> String {
+pub fn exposure(s: f64) -> String {
     if s >= 0.4 {
         lang::decimal(format!("{s:.1} s"))
     } else {

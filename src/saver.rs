@@ -45,6 +45,7 @@ impl Saver {
                     c.age = change.age.max(c.age);
                     c.look = change.look.or(c.look.take());
                     c.stars = change.stars.or(c.stars);
+                    c.label = change.label.or(c.label);
                 }
                 None => q.jobs.push((item.clone(), change)),
             }
@@ -124,7 +125,7 @@ fn work(s: &Shared, tx: &Sender<Outcome>, ctx: &egui::Context) {
         if let Ok(n) = &made {
             next.insert((item.id, item.stamp()), n.clone());
         }
-        let _ = tx.send(Outcome::Written { old: item, new: made, stars: change.stars, age: change.age });
+        let _ = tx.send(Outcome::Written { old: item, new: made, stars: change.stars, label: change.label, age: change.age });
         if let Ok(mut q) = s.q.lock() {
             q.busy = None;
         }

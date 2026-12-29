@@ -135,7 +135,7 @@ fn add<B: Bytes + ?Sized>(d: &B, off: usize, len: usize, out: &mut Embedded) {
 }
 
 /// Walks the JPEG segments up to the image dimensions. `f` gets the marker, start and length of the body.
-fn segments<B: Bytes + ?Sized>(
+pub fn segments<B: Bytes + ?Sized>(
     d: &B,
     at: usize,
     mut f: impl FnMut(u8, usize, usize),
@@ -223,19 +223,19 @@ fn mpf<B: Bytes + ?Sized>(d: &B, base: usize, out: &mut Embedded) {
     }
 }
 
-fn be32<B: Bytes + ?Sized>(d: &B, p: usize) -> Option<u32> {
+pub fn be32<B: Bytes + ?Sized>(d: &B, p: usize) -> Option<u32> {
     Some(u32::from_be_bytes(d.get(p, 4)?.as_ref().try_into().ok()?))
 }
 
-struct Reader<'a, B: ?Sized> {
-    d: &'a B,
+pub struct Reader<'a, B: ?Sized> {
+    pub d: &'a B,
     /// Start of the TIFF block that addresses are relative to.
-    base: usize,
-    le: bool,
+    pub base: usize,
+    pub le: bool,
 }
 
 impl<'a, B: Bytes + ?Sized> Reader<'a, B> {
-    fn new(d: &'a B, base: usize) -> Option<Self> {
+    pub fn new(d: &'a B, base: usize) -> Option<Self> {
         let le = match d.get(base, 2)?.as_ref() {
             b"II" => true,
             b"MM" => false,
@@ -243,16 +243,16 @@ impl<'a, B: Bytes + ?Sized> Reader<'a, B> {
         };
         Some(Self { d, base, le })
     }
-    fn u16(&self, p: usize) -> Option<u16> {
+    pub fn u16(&self, p: usize) -> Option<u16> {
         let b = self.d.get(self.base.checked_add(p)?, 2)?.as_ref().try_into().ok()?;
         Some(if self.le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
     }
-    fn u32(&self, p: usize) -> Option<u32> {
+    pub fn u32(&self, p: usize) -> Option<u32> {
         let b = self.d.get(self.base.checked_add(p)?, 4)?.as_ref().try_into().ok()?;
         Some(if self.le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
     }
     /// Integer values of one entry.
-    fn values(&self, entry: usize) -> Option<Vec<u32>> {
+    pub fn values(&self, entry: usize) -> Option<Vec<u32>> {
         let size = match self.u16(entry + 2)? {
             3 => 2,
             4 | 13 => 4,

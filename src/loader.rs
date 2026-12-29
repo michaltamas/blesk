@@ -97,6 +97,8 @@ pub struct Loader {
     since: (u64, Instant),
     /// How many neighbors are prepared ahead and how many photos stay in memory.
     pub ahead: usize,
+    /// How many photos are on screen at once.
+    pub together: usize,
     keep: usize,
 }
 
@@ -135,6 +137,7 @@ impl Loader {
             last: Vec::new(),
             clock: 0,
             since: (0, Instant::now()),
+            together: 1,
             ahead: if plenty { 4 } else { 2 },
             keep: if plenty { 7 } else { 5 },
         }
@@ -259,13 +262,15 @@ impl Loader {
         let settled = !heavy || wait.is_zero();
         let again = (!settled).then_some(wait);
         // Full resolution is kept only for the photo on screen, it is over 100 MB.
+        let seen = &near[..self.together.clamp(1, near.len())];
+        let on_screen = |id: u64| seen.iter().any(|i| i.id == id);
         for (id, s) in &mut self.slots {
-            if *id != cur.id && !s.tiles.is_empty() {
+            if !on_screen(*id) && !s.tiles.is_empty() {
                 s.tiles.clear();
                 s.full_done = false;
             }
         }
-        self.waiting.retain(|(id, _)| *id == cur.id);
+        self.waiting.retain(|(id, _)| on_screen(*id));
         if self.slots.len() > self.keep.max(near.len()) {
             let mut old: Vec<_> = self.slots.iter().map(|(k, s)| (s.used, *k)).collect();
             old.sort_unstable();
@@ -290,14 +295,16 @@ impl Loader {
             }
         };
         push(cur, Stage::Quick);
-        if info {
-            push(cur, Stage::Info);
-        }
-        if full {
-            push(cur, Stage::Full);
+        for i in seen {
+            if info {
+                push(i, Stage::Info);
+            }
+            if full {
+                push(i, Stage::Full);
+            }
         }
         // From the network only what need not be read whole is prepared ahead, plus the two nearest.
-        let light = |n: usize, i: &Arc<Item>| !i.remote || n < 2 || decode::cheap(i);
+        let light = |n: usize, i: &Arc<Item>| !i.remote || n < 2.max(self.together) || decode::cheap(i);
         near[1..].iter().take(2).for_each(|i| push(i, Stage::Quick));
         if settled {
             push(cur, Stage::Fine);

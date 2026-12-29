@@ -6,15 +6,17 @@ use crate::disk;
 use crate::kit;
 use crate::loader::Loader;
 use crate::pick::{self, Step};
-use crate::rating::{Flag, Ratings, Stars};
+use crate::similar::{self, Place, Print};
+use crate::rating::{Flag, Mark, Ratings, Stars};
 use crate::scan::{Folder, Item, Msg, Scanner, fold, hash, natural};
 use crate::saver::Saver;
 use crate::settings;
 use crate::thumbs::Thumbs;
 use crate::actions::{Outcome, Rename};
+use crate::compare::{Compare, Marked};
 use crate::tree::Tree;
 use crate::viewer::Viewer;
-use crate::{decode, thumbs};
+use crate::{decode, import, thumbs};
 use eframe::egui;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -64,16 +66,24 @@ pub enum Filter {
     Kept,
     Rejected,
     Undecided,
+    Label(u8),
+    Similar,
 }
 
 impl Filter {
-    pub const ALL: [(Filter, &'static str); 6] = [
+    pub const ALL: [(Filter, &'static str); 12] = [
         (Filter::All, mark("All photos")),
         (Filter::Raw, mark("RAW only")),
         (Filter::Other, mark("No RAW")),
         (Filter::Kept, mark("Kept")),
         (Filter::Rejected, mark("Rejected")),
         (Filter::Undecided, mark("Undecided")),
+        (Filter::Label(1), mark("Red label")),
+        (Filter::Label(2), mark("Yellow label")),
+        (Filter::Label(3), mark("Green label")),
+        (Filter::Label(4), mark("Blue label")),
+        (Filter::Label(5), mark("Purple label")),
+        (Filter::Similar, mark("Similar shots")),
     ];
 }
 
@@ -92,6 +102,12 @@ pub struct Settings {
     pub pair: bool,
     /// Zoom and position stay when moving to another photo.
     pub hold: bool,
+    /// Show which shots are similar.
+    pub similar: bool,
+    pub import_to: PathBuf,
+    pub import_backup: Option<PathBuf>,
+    pub import_twice: bool,
+    pub import_layout: import::Layout,
 }
 
 /// Offer to become the default app for photos.
@@ -106,7 +122,12 @@ pub enum Offer {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { grid: true, thumb: 160.0, sort: Sort::Name, desc: false, strip: 128.0, folder: None, asked: false, lang: Lang::En, pair: true, hold: false }
+        Self { grid: true, thumb: 160.0, sort: Sort::Name, desc: false, strip: 128.0, folder: None, asked: false, lang: Lang::En, pair: true, hold: false, similar: false,
+            import_to: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Pictures"),
+            import_backup: None,
+            import_twice: false,
+            import_layout: import::Layout::default(),
+        }
     }
 }
 
@@ -142,8 +163,13 @@ impl Settings {
                 }
                 "pair" => s.pair = v == "1",
                 "hold" => s.hold = v == "1",
+                "similar" => s.similar = v == "1",
                 "asked" => s.asked = v == "1",
                 "lang" => s.lang = Lang::from_code(v).unwrap_or_default(),
+                "import-to" => s.import_to = v.into(),
+                "import-backup" => s.import_backup = Some(v.into()),
+                "import-twice" => s.import_twice = v == "1",
+                "import-layout" => s.import_layout = import::Layout::from_code(v),
                 "folder" => s.folder = Some(v.into()),
                 _ => {}
             }
@@ -154,8 +180,15 @@ impl Settings {
     fn text(&self) -> String {
         let sort = Sort::ALL.iter().find(|s| s.0 == self.sort).map_or("name", |s| s.1);
         let folder = self.folder.as_deref().and_then(Path::to_str).unwrap_or_default();
+        let path = |p: &Path| p.to_str().filter(|t| !t.contains('\n')).map(str::to_owned);
+        let mut more = format!("similar={}\nimport-twice={}\nimport-layout={}\n", self.similar as u8, self.import_twice as u8, self.import_layout.code());
+        for (k, p) in [("import-to", Some(&self.import_to)), ("import-backup", self.import_backup.as_ref())] {
+            if let Some(t) = p.and_then(|p| path(p)) {
+                more += &format!("{k}={t}\n");
+            }
+        }
         format!(
-            "grid={}\ndesc={}\nthumb={}\nstrip={}\nsort={sort}\nasked={}\nlang={}\npair={}\nhold={}\nfolder={folder}\n",
+            "grid={}\ndesc={}\nthumb={}\nstrip={}\nsort={sort}\nasked={}\nlang={}\npair={}\nhold={}\n{more}folder={folder}\n",
             self.grid as u8, self.desc as u8, self.thumb, self.strip, self.asked as u8, self.lang.code(), self.pair as u8, self.hold as u8
         )
     }
@@ -234,10 +267,19 @@ fn read_meta(i: &Arc<Item>) -> Option<(u64, Meta)> {
     Some((i.id, disk::in_turn(i.remote, false, || decode::meta(i))?))
 }
 
-/// Stars written with the photo.
-fn read_stars(i: &Arc<Item>) -> Option<(Arc<Item>, u8)> {
+/// The thumbnail is usually saved already, so this is quick.
+fn read_print(i: &Arc<Item>) -> Option<(u64, Arc<Print>)> {
+    let made = std::panic::catch_unwind(|| thumbs::make(i, thumbs::Tier::Mini, disk::cache_dir().as_deref(), false, &|| true));
+    Some((i.id, Arc::new(Print::new(&made.ok()??.0))))
+}
+
+/// Item, stars and label.
+type Marks = (Arc<Item>, Option<u8>, Option<u8>);
+
+/// Stars and the label written with the photo.
+fn read_stars(i: &Arc<Item>) -> Option<Marks> {
     let s = settings::known(i).unwrap_or_else(|| disk::in_turn(i.remote, false, || settings::of(i)));
-    Some((i.clone(), s.stars?))
+    (s.stars.is_some() || s.label.is_some()).then(|| (i.clone(), s.stars, s.label))
 }
 
 pub struct App {
@@ -260,10 +302,29 @@ pub struct App {
     /// Details saved from last time; read in the background.
     stored_meta: Option<Receiver<HashMap<u64, Meta>>>,
     indexer: Option<Indexer<(u64, Meta)>>,
-    star_reader: Option<Indexer<(Arc<Item>, u8)>>,
+    star_reader: Option<Indexer<Marks>>,
     /// Stars from the photos changed a rating that is in the list.
     new_stars: bool,
     pub saver: Saver,
+    /// Tiny versions of photos for finding similar ones, and the groups found.
+    pub prints: HashMap<u64, Arc<Print>>,
+    pub groups: HashMap<u64, Place>,
+    printer: Option<Indexer<(u64, Arc<Print>)>>,
+    /// Prints have already been looked up for this content of the folder.
+    printed: bool,
+    /// Something has changed since the groups were computed.
+    regroup: bool,
+    grouping: bool,
+    pub compare: Option<Compare>,
+    /// Photos whose sharpness is still to be estimated.
+    pub measure: Vec<Arc<Item>>,
+    pub measuring: bool,
+    /// Marks over the open photo: what they are for and the picture.
+    pub marks: Option<((u64, u64, Marked), Option<egui::TextureHandle>)>,
+    pub marking: bool,
+    pub demo_compare: Option<usize>,
+    pub compare_soon: Option<Arc<Item>>,
+    pub new_marks: Option<((u64, u64, Marked), Option<crate::mac::Pixels>)>,
     /// Details have already been looked up for this content of the folder.
     indexed: bool,
     pub ratings: Ratings,
@@ -293,6 +354,11 @@ pub struct App {
     /// Rejected photos waiting for confirmation that they go to the Trash.
     pub clearing: Option<Vec<Arc<Item>>>,
     pub help: bool,
+    /// Connected memory cards.
+    pub cards: Vec<PathBuf>,
+    pub form: Option<import::Form>,
+    pub job: Option<import::Job>,
+    pub imported: Option<Result<import::Report, String>>,
     /// The press of the mouse button has already changed the selection.
     pub pressed: bool,
     pub focus_search: bool,
@@ -378,6 +444,20 @@ impl App {
             star_reader: None,
             new_stars: false,
             saver: Saver::new(outcomes.0.clone(), ctx),
+            prints: HashMap::new(),
+            groups: HashMap::new(),
+            printer: None,
+            printed: false,
+            regroup: false,
+            grouping: false,
+            compare: None,
+            measure: Vec::new(),
+            measuring: false,
+            marks: None,
+            marking: false,
+            demo_compare: None,
+            compare_soon: None,
+            new_marks: None,
             indexed: false,
             ratings: Ratings::load(shot.is_none()),
             stars: Stars::Any,
@@ -396,6 +476,10 @@ impl App {
             find: None,
             clearing: None,
             help: false,
+            cards: Vec::new(),
+            form: None,
+            job: None,
+            imported: None,
             pressed: false,
             focus_search: false,
             reveal: false,
@@ -461,6 +545,9 @@ impl App {
         self.reset_scroll = true;
         self.indexer = None;
         self.star_reader = None;
+        self.printer = None;
+        self.prints.clear();
+        self.groups.clear();
         self.set.folder = Some(self.folder.clone());
         self.tree.reveal(&self.folder, &self.scanner);
         self.rescan();
@@ -498,14 +585,21 @@ impl App {
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.scanner.inbox.try_recv() {
             match m {
-                Msg::Volumes(v) => self.tree.set_volumes(v),
+                Msg::Volumes(v) => {
+                    // A card in the reader of the one running tests must not decide how they end.
+                    if !cfg!(test) {
+                        let all = v.clone();
+                        self.in_background(ctx, move || Outcome::Cards(crate::import::cards(&all)));
+                    }
+                    self.tree.set_volumes(v);
+                }
                 Msg::Children { path, folders } => self.tree.set_children(path, folders),
                 Msg::Folder { ticket, listing, ok, done, append } => {
                     if ticket != self.ticket {
                         continue;
                     }
                     self.scanning = !done;
-                    self.indexed = false;
+                    (self.indexed, self.printed) = (false, false);
                     if ok && done {
                         self.thumbs.forgive();
                         self.loader.forgive();
@@ -520,6 +614,7 @@ impl App {
                     if self.demo_stars {
                         for (n, i) in self.items.iter().enumerate() {
                             self.ratings.set(i, [5, 0, 3, 4, 0, 2, 1][n % 7]);
+                            self.ratings.set_mark(Mark::Label, i, [3, 0, 2, 0, 1, 4, 5, 0][n % 8]);
                         }
                     }
                     self.refresh();
@@ -547,8 +642,11 @@ impl App {
                                 v.strip_pinned = strip;
                                 v.info = strip;
                                 v.zoom = zoom;
-                                if self.demo_edit.is_some() {
-                                    v.start_edit(crate::actions::First::None);
+                                match self.demo_edit.as_deref() {
+                                    Some("focus") => v.mark = Some(Marked::Focus),
+                                    Some("lost") => v.mark = Some(Marked::Lost),
+                                    Some(_) => v.start_edit(crate::actions::First::None),
+                                    None => {}
                                 }
                             }
                         }
@@ -579,6 +677,7 @@ impl App {
             self.learn(got);
             if ended {
                 self.indexer = None;
+                self.regroup = true;
             }
             // The order does not change under one's hands while reading, it is sorted once at the end.
             if ended && self.sorted_by_meta() {
@@ -587,19 +686,113 @@ impl App {
         }
         if let Some(r) = &self.star_reader {
             let (got, ended) = r.take();
-            for (i, s) in got {
-                self.new_stars |= self.ratings.learn(&i, s);
+            for (i, stars, label) in got {
+                self.new_stars |= stars.is_some_and(|s| self.ratings.learn(Mark::Stars, &i, s));
+                self.new_stars |= label.is_some_and(|l| self.ratings.learn(Mark::Label, &i, l));
             }
             if ended {
                 self.star_reader = None;
             }
             // The list does not change under an open photo, it is filtered again after closing.
-            if ended && std::mem::take(&mut self.new_stars) && self.viewer.is_none() && self.by_stars() {
+            if ended && std::mem::take(&mut self.new_stars) && self.viewer.is_none() && (self.by_stars() || self.by_flags()) {
                 self.refresh();
             }
         }
+        self.find_similar(ctx);
         self.thumbs.poll(ctx);
         self.loader.poll(ctx);
+    }
+
+    /// Groups of similar shots; nothing is read or computed until the person asks for them.
+    fn find_similar(&mut self, ctx: &egui::Context) {
+        if !self.set.similar {
+            return;
+        }
+        if !self.printed && !self.scanning && self.printer.is_none() {
+            self.printed = true;
+            self.regroup = true;
+            let missing: Vec<_> = self.items.iter().filter(|i| !self.prints.contains_key(&i.id)).cloned().collect();
+            if !missing.is_empty() {
+                self.printer = Some(index(missing, ctx.clone(), read_print));
+            }
+        }
+        if let Some(ix) = &self.printer {
+            let (got, ended) = ix.take();
+            self.prints.extend(got);
+            if ended {
+                self.printer = None;
+                self.regroup = true;
+            }
+        }
+        let ready = self.printer.is_none() && self.indexer.is_none() && (self.indexed || self.stored_meta.is_none());
+        if self.regroup && ready && !self.scanning && !self.grouping {
+            (self.regroup, self.grouping) = (false, true);
+            let hidden: HashSet<u64> = pick::pairs(&self.items).values().filter(|_| self.set.pair).map(|i| i.id).collect();
+            let shots: Vec<_> = self
+                .items
+                .iter()
+                .filter(|i| !hidden.contains(&i.id))
+                .filter_map(|i| {
+                    let taken = self.meta.get(&i.id).and_then(|m| m.taken.clone());
+                    Some(similar::Shot { item: i.clone(), taken, print: self.prints.get(&i.id)?.clone() })
+                })
+                .collect();
+            let folder = hash(&[self.folder.as_os_str().as_encoded_bytes()]);
+            self.in_background(ctx, move || Outcome::Grouped(folder, similar::groups(shots)));
+        }
+    }
+
+    pub fn grouped(&mut self, folder: u64, groups: HashMap<u64, Place>) {
+        self.grouping = false;
+        if folder != hash(&[self.folder.as_os_str().as_encoded_bytes()]) {
+            self.regroup = true;
+            return;
+        }
+        let changed = self.groups != groups;
+        self.groups = groups;
+        if changed && self.filter == Filter::Similar && self.viewer.is_none() && self.compare.is_none() {
+            self.refresh();
+        }
+        if let Some(i) = self.demo_compare.take().and_then(|n| self.view.get(n).cloned()) {
+            self.compare_soon = Some(i);
+        }
+    }
+
+    pub fn comparing_shots(&self) -> bool {
+        self.set.similar && (self.printer.is_some() || self.grouping || (self.regroup && !self.scanning))
+    }
+
+    pub fn show_similar(&mut self, on: bool) {
+        self.set.similar = on;
+        (self.printed, self.regroup) = (false, on);
+        if !on {
+            self.groups.clear();
+            self.printer = None;
+        }
+    }
+
+    /// Asks for the marks over the photo; until they are computed, the photo stays clean.
+    pub fn marks_for(&mut self, ctx: &egui::Context, item: &Arc<Item>, what: Marked) -> Option<egui::TextureId> {
+        let key = (item.id, settings::age() ^ item.stamp(), what);
+        if let Some((k, tex)) = &self.marks
+            && *k == key
+        {
+            return tex.as_ref().map(|t| t.id());
+        }
+        if !self.marking {
+            self.marking = true;
+            let i = item.clone();
+            self.in_background(ctx, move || {
+                let made = std::panic::catch_unwind(|| crate::compare::mark_picture(&i, what));
+                Outcome::Marked(key, made.ok().flatten())
+            });
+        }
+        None
+    }
+
+    pub fn marked_done(&mut self, key: (u64, u64, Marked), px: Option<crate::mac::Pixels>) {
+        self.marking = false;
+        self.new_marks = Some((key, px));
     }
 
     /// Remembers new details on disk too.
@@ -616,13 +809,13 @@ impl App {
     }
 
     fn needs_meta(&self) -> bool {
-        !self.set.grid || self.sorted_by_meta()
+        !self.set.grid || self.sorted_by_meta() || self.set.similar
     }
 
     // ------------------------------------------------------------ stars
 
     fn by_flags(&self) -> bool {
-        matches!(self.filter, Filter::Kept | Filter::Rejected | Filter::Undecided)
+        matches!(self.filter, Filter::Kept | Filter::Rejected | Filter::Undecided | Filter::Label(_))
     }
 
     fn by_stars(&self) -> bool {
@@ -677,11 +870,17 @@ impl App {
                 Filter::Kept => self.ratings.flag(&i.path) == Flag::Kept,
                 Filter::Rejected => self.ratings.flag(&i.path) == Flag::Rejected,
                 Filter::Undecided => self.ratings.flag(&i.path) == Flag::None,
+                Filter::Label(n) => self.label_of(i) == n,
+                Filter::Similar => self.groups.contains_key(&i.id),
             })
             .filter(|i| !behind.contains(&i.id) && hit(&i.fold) && self.stars.hit(self.stars_of(i)))
             .cloned()
             .collect();
         order(&mut self.view, self.set.sort, self.set.desc, &self.meta, &self.ratings, self.seed);
+        if self.filter == Filter::Similar {
+            // Shots of one group belong next to each other whatever the order.
+            self.view.sort_by_key(|i| self.groups.get(&i.id).map(|p| (p.group, p.at)));
+        }
 
         self.trim_picked();
         self.anchor = None;
@@ -877,7 +1076,12 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.open_path(p);
         }
-        if self.viewer.is_some() {
+        if let Some(i) = self.compare_soon.take() {
+            self.start_compare(&ctx, &i);
+        }
+        if self.compare.is_some() {
+            self.show_compare(ui, screen.clamp(1024, 8000));
+        } else if self.viewer.is_some() {
             self.show_viewer(ui, screen.clamp(1024, 8000));
         } else {
             self.show_browser(ui);
@@ -901,13 +1105,22 @@ impl eframe::App for App {
                 }
             }
         }
+        // Marks are drawn only over a sharp photo.
+        let marked = self.viewer.as_ref().is_none_or(|v| {
+            let sharp = || self.view.get(v.index).and_then(|i| self.loader.slot(i.id)).is_some_and(|s| s.sharp);
+            v.mark.is_none() || self.marks.is_some() && sharp()
+        });
+        let ready = marked && self.viewer.as_ref().is_none_or(Viewer::drawn) && !self.comparing_shots() && self.demo_compare.is_none() && !self.measuring;
         if let Some(s) = &mut self.shot {
-            s.tick(&ctx, self.viewer.as_ref().is_none_or(Viewer::drawn));
+            s.tick(&ctx, ready);
         }
     }
 
     /// The app does not close until the edits are on disk.
     fn on_exit(&mut self) {
+        if let Some(j) = self.job.take() {
+            j.end();
+        }
         self.saver.finish();
     }
 
@@ -919,6 +1132,7 @@ impl eframe::App for App {
 impl App {
     /// Opens a folder; shows a photo in full screen with its folder around it.
     pub fn open_path(&mut self, p: PathBuf) {
+        self.compare = None;
         self.wanted = None;
         if p.is_dir() {
             if self.viewer.is_some() {
@@ -1310,6 +1524,11 @@ mod tests {
             lang: Lang::Sk,
             pair: false,
             hold: true,
+            similar: true,
+            import_to: "/x = y".into(),
+            import_backup: Some("/Volumes/b".into()),
+            import_twice: true,
+            import_layout: import::Layout::One,
         };
         assert_eq!(Settings::parse(&s.text()).text(), s.text());
         assert_eq!(Settings::parse("thumb=99999\nnonsense").thumb, THUMB_MAX);

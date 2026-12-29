@@ -4,7 +4,7 @@ use crate::actions::{Outcome, rename_file};
 use crate::app::{App, Filter};
 use crate::decode::Kind;
 use crate::lang::{self, tr, trf};
-use crate::rating::Flag;
+use crate::rating::{Flag, Mark};
 use crate::scan::{Item, hash};
 use crate::settings::Change;
 use eframe::egui;
@@ -21,7 +21,7 @@ pub enum Step {
     Trash(Vec<Gone>, Vec<(PathBuf, Flag)>),
     /// The name before and the path now.
     Rename(Vec<(String, PathBuf)>),
-    Stars(Vec<(PathBuf, u8)>),
+    Marks(Mark, Vec<(PathBuf, u8)>),
     Flags(Vec<(PathBuf, Flag)>),
 }
 
@@ -138,33 +138,58 @@ impl App {
 
     /// A pair counts as rated when either of its files is.
     pub fn stars_of(&self, item: &Item) -> u8 {
-        match self.ratings.get(item) {
-            0 => self.pairs.get(&item.id).map_or(0, |j| self.ratings.get(j)),
+        self.mark_of(Mark::Stars, item)
+    }
+
+    pub fn label_of(&self, item: &Item) -> u8 {
+        self.mark_of(Mark::Label, item)
+    }
+
+    fn mark_of(&self, m: Mark, item: &Item) -> u8 {
+        match self.ratings.mark(m, item) {
+            0 => self.pairs.get(&item.id).map_or(0, |j| self.ratings.mark(m, j)),
             n => n,
         }
     }
 
     pub fn rate(&mut self, items: &[Arc<Item>], stars: u8) {
-        let old: Vec<_> =
-            items.iter().map(|i| (i.path.clone(), self.stars_of(i))).filter(|(_, s)| *s != stars).collect();
-        if !old.is_empty() {
-            self.remember(Step::Stars(old));
-        }
-        self.put_stars(items.iter().map(|i| (i.clone(), stars)).collect());
+        self.give(Mark::Stars, items, stars);
     }
 
-    fn put_stars(&mut self, list: Vec<(Arc<Item>, u8)>) {
+    /// The label the photos already have is taken away, the same as in Lightroom.
+    pub fn label(&mut self, items: &[Arc<Item>], label: u8) {
+        let all = items.iter().all(|i| self.label_of(i) == label);
+        self.give(Mark::Label, items, if all { 0 } else { label });
+    }
+
+    fn give(&mut self, m: Mark, items: &[Arc<Item>], value: u8) {
+        let old: Vec<_> =
+            items.iter().map(|i| (i.path.clone(), self.mark_of(m, i))).filter(|(_, s)| *s != value).collect();
+        if !old.is_empty() {
+            self.remember(Step::Marks(m, old));
+        }
+        self.put_marks(m, items.iter().map(|i| (i.clone(), value)).collect());
+    }
+
+    fn put_marks(&mut self, m: Mark, list: Vec<(Arc<Item>, u8)>) {
         let mut hidden = false;
         let mut lost = false;
-        for (item, stars) in list {
-            hidden |= !self.stars.hit(stars);
+        for (item, value) in list {
+            hidden |= match (m, self.filter) {
+                (Mark::Stars, _) => !self.stars.hit(value),
+                (Mark::Label, Filter::Label(n)) => n != value,
+                _ => false,
+            };
             // Usually only the RAW is written, a JPG would have to be saved again whole.
-            let other = self.pairs.get(&item.id).filter(|j| !matches!(self.ratings.get(j), 0)).cloned();
+            let other = self.pairs.get(&item.id).filter(|j| self.ratings.mark(m, j) != 0).cloned();
             for i in [Some(item), other].into_iter().flatten() {
-                if self.ratings.get(&i) != stars && !self.keep_settings {
-                    self.saver.send(&i, Change { stars: Some(stars), ..Change::default() });
+                if self.ratings.mark(m, &i) != value && !self.keep_settings {
+                    self.saver.send(&i, match m {
+                        Mark::Stars => Change { stars: Some(value), ..Change::default() },
+                        Mark::Label => Change { label: Some(value), ..Change::default() },
+                    });
                 }
-                lost |= !self.ratings.set(&i, stars);
+                lost |= !self.ratings.set_mark(m, &i, value);
             }
         }
         self.unsaved = lost;
@@ -202,6 +227,14 @@ impl App {
         }
     }
 
+    /// One is kept and the rest rejected; undo takes it back at once.
+    pub fn decide(&mut self, keep: &Arc<Item>, rest: &[Arc<Item>]) {
+        let new = [(keep, Flag::Kept)].into_iter().chain(rest.iter().map(|i| (i, Flag::Rejected)));
+        let new: Vec<_> = new.map(|(i, f)| (i.path.clone(), f)).collect();
+        self.remember(Step::Flags(new.iter().map(|(p, _)| (p.clone(), self.ratings.flag(p))).collect()));
+        self.put_flags(new);
+    }
+
     pub fn recount(&mut self) {
         self.rejected = self.items.iter().filter(|i| self.ratings.flag(&i.path) == Flag::Rejected).count();
     }
@@ -226,12 +259,12 @@ impl App {
             return;
         };
         match step {
-            Step::Stars(old) => {
+            Step::Marks(m, old) => {
                 let first = old.first().map(|o| o.0.clone());
                 let list = old.iter().filter_map(|(p, s)| Some((self.at_path(p)?, *s))).collect();
-                self.put_stars(list);
+                self.put_marks(m, list);
                 self.jump_to(first.as_deref());
-                self.say(tr("The rating is back"));
+                self.say(if m == Mark::Stars { tr("The rating is back") } else { tr("The label is back") });
             }
             Step::Flags(old) => {
                 let first = old.first().map(|o| o.0.clone());
@@ -447,6 +480,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn comparing_by_hand() {
+        use egui::{Event, Key, Modifiers, Pos2};
+        let (mut a, _, dir) = app("compare", &["1.jpg", "2.jpg", "3.jpg", "4.jpg", "5.jpg", "6.jpg"]);
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut press = |a: &mut App, key: Key, modifiers: Modifiers| {
+            for events in [vec![Event::ModifiersChanged(modifiers), Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }], vec![]] {
+                time += 0.4;
+                let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1360.0, 860.0));
+                let raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), max_texture_side: Some(8192), events, ..Default::default() };
+                let _ = ctx.run_ui(raw, |ui| {
+                    a.poll(&ctx);
+                    a.poll_actions();
+                    if a.compare.is_some() {
+                        a.show_compare(ui, 1200)
+                    } else if a.viewer.is_some() {
+                        a.show_viewer(ui, 1200)
+                    } else {
+                        a.show_browser(ui)
+                    }
+                    a.overlays(&ctx);
+                });
+            }
+        };
+        let left = |a: &App| a.compare.as_ref().unwrap().left().iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        // Without a selection: this photo and the next one.
+        a.choose(Some(5), false, false);
+        press(&mut a, Key::C, Modifiers::NONE);
+        assert_eq!(left(&a), ["5.jpg", "6.jpg"]);
+        press(&mut a, Key::Escape, Modifiers::NONE);
+        assert!(a.compare.is_none());
+        // Five chosen photos; the rejected one leaves and undo returns it.
+        a.choose(Some(0), false, false);
+        a.choose(Some(4), false, true);
+        press(&mut a, Key::C, Modifiers::NONE);
+        assert_eq!(left(&a).len(), 5);
+        a.compare.as_mut().unwrap().focus = 1;
+        press(&mut a, Key::X, Modifiers::NONE);
+        assert_eq!(left(&a), ["1.jpg", "3.jpg", "4.jpg", "5.jpg"]);
+        assert_eq!(a.ratings.flag(&dir.join("2.jpg")), Flag::Rejected);
+        press(&mut a, Key::Z, Modifiers::COMMAND);
+        assert_eq!(left(&a).len(), 5);
+        assert_eq!(a.ratings.flag(&dir.join("2.jpg")), Flag::None);
+        press(&mut a, Key::Z, Modifiers::NONE);
+        assert_eq!(a.compare.as_ref().unwrap().zoom, Some(1.0));
+        // Until nothing is left.
+        for _ in 0..5 {
+            press(&mut a, Key::X, Modifiers::NONE);
+        }
+        press(&mut a, Key::Escape, Modifiers::NONE);
+        assert!(a.compare.is_none() && a.rejected == 5);
+        // From an open photo and back to it.
+        a.open_photo(5);
+        press(&mut a, Key::C, Modifiers::NONE);
+        assert!(a.compare.is_some() && a.viewer.is_some());
+        press(&mut a, Key::Escape, Modifiers::NONE);
+        assert!(a.compare.is_none() && a.viewer.is_some());
+        press(&mut a, Key::F, Modifiers::NONE);
+        assert_eq!(a.viewer.as_ref().unwrap().mark, Some(crate::compare::Marked::Focus));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Mouse and keys the way a person uses them, in the browser and in full screen.
     #[test]
     fn choosing_by_hand() {
@@ -519,6 +615,13 @@ mod tests {
         assert_eq!(flags(&a), [Flag::Kept, Flag::Rejected, Flag::Rejected, Flag::None]);
         key(&mut a, Key::Z, Modifiers::COMMAND);
         assert_eq!((flags(&a)[2], a.viewer.as_ref().map(|v| v.index)), (Flag::None, Some(2)), "undo goes back to the photo");
+        // A label is given with a digit and the same digit takes it away.
+        key(&mut a, Key::Num7, Modifiers::NONE);
+        assert_eq!((a.label_of(&a.view[2]), a.stars_of(&a.view[2])), (2, 0));
+        key(&mut a, Key::Num7, Modifiers::NONE);
+        assert_eq!(a.label_of(&a.view[2]), 0);
+        key(&mut a, Key::Z, Modifiers::COMMAND);
+        assert_eq!(a.label_of(&a.view[2]), 2, "undo returns the label");
         // Zoom is kept only when it was asked for.
         for (hold, kept) in [(true, true), (false, false)] {
             key(&mut a, Key::K, Modifiers::NONE);

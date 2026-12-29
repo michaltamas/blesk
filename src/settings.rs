@@ -8,6 +8,7 @@ use crate::disk::{self, Reader};
 use crate::edit::{Base, Extra, Facts, Look, WHOLE};
 use crate::embed;
 use crate::mask::{Area, Local, Part, Sliders, Stroke};
+use crate::rating;
 use crate::retouch::{self, Spot};
 use crate::scan::{self, Item, Side, hash};
 use crate::xmp::{CRS, Doc, Node, PHOTOSHOP, TIFF, XAP};
@@ -21,6 +22,8 @@ pub struct Settings {
     pub look: Look,
     /// Stars written with the photo.
     pub stars: Option<u8>,
+    /// Color label; zero when the file has none or an unknown one.
+    pub label: Option<u8>,
     /// What Lightroom did in the photo and Blesk cannot show.
     pub hidden: Vec<&'static str>,
 }
@@ -66,7 +69,8 @@ pub fn read(d: &Doc, raw: bool) -> Settings {
     let get = |n: &str| d.get(CRS, n);
     let num = |n: &str| get(n).and_then(|s| number(&s)).unwrap_or(0.0);
     let stars = d.get(XAP, "Rating").and_then(|s| number(&s)).map(|n| n.clamp(0.0, 5.0) as u8);
-    let mut out = Settings { stars, ..Settings::default() };
+    let label = Some(d.get(XAP, "Label").map_or(0, |s| rating::label_from(&s)));
+    let mut out = Settings { stars, label, ..Settings::default() };
     let turn = d.get(TIFF, "Orientation").and_then(|s| number(&s)).map_or(0, |n| n as u16);
     out.look.shape.orientation = if turn <= 8 { turn } else { 0 };
     // An exported photo already has the edits in it, they must not be applied a second time.
@@ -209,8 +213,15 @@ fn colors(d: &Doc) -> Vec<Swatch> {
 
 /// A mark in a field Lightroom leaves alone: Blesk made the spot and nobody has moved the source
 /// since. Without it, it is an ordinary repair with one source.
-fn seed(x: &str, y: &str) -> String {
-    (hash(&[b"blesk", x.as_bytes(), y.as_bytes()]) % 900_000_000 + 100_000_000).to_string()
+/// Marks a thing moved from elsewhere in the place where smart replacements keep their variant.
+const MOVED: u32 = 1000;
+
+fn seed(x: &str, y: &str, variant: u32) -> String {
+    let n = match variant {
+        0 => hash(&[b"blesk", x.as_bytes(), y.as_bytes()]),
+        v => hash(&[b"blesk", x.as_bytes(), y.as_bytes(), &v.to_le_bytes()]),
+    };
+    (n % 900_000_000 + 100_000_000).to_string()
 }
 
 fn spots(d: &Doc) -> Vec<Spot> {
@@ -235,14 +246,16 @@ fn spots(d: &Doc) -> Vec<Spot> {
         }
         let first = strokes.iter().find_map(|s| s.dabs.first()).copied();
         let from = get("SourceX").zip(get("OffsetY"));
-        let ours = from.as_ref().is_some_and(|(x, y)| get("Seed") == Some(seed(x, y)));
+        let variant = from.as_ref().zip(get("Seed")).and_then(|((x, y), s)| (0..retouch::ALL).find(|v| seed(x, y, *v) == s));
+        let moved = from.as_ref().zip(get("Seed")).is_some_and(|((x, y), s)| seed(x, y, MOVED) == s);
+        let ours = variant.is_some() || moved;
         let shift = match (num("SourceX").zip(num("OffsetY")), first) {
             (Some((x, y)), Some(f)) => Some([x - f[0], y - f[1]]),
             _ => None,
         };
         let kind = match (get("SpotType").as_deref(), shift) {
             _ if first.is_none() => Kind::Other,
-            (Some("heal"), Some(_)) if ours => Kind::Smart,
+            (Some("heal"), Some(_)) if variant.is_some() => Kind::Smart,
             (Some("heal") | None, Some(_)) => Kind::Heal,
             (Some("clone"), Some(_)) => Kind::Clone,
             // Only Lightroom has the replacement itself; Blesk makes its own for the same place.
@@ -257,6 +270,8 @@ fn spots(d: &Doc) -> Vec<Spot> {
             opacity: num("Opacity").unwrap_or(1.0).clamp(0.0, 1.0),
             origin: Some(i),
             foreign: !ours,
+            variant: variant.unwrap_or(0),
+            moved,
         }
     };
     list.items().into_iter().enumerate().map(one).collect()
@@ -645,8 +660,8 @@ fn write_spots(d: &mut Doc, old: &[Spot], new: &[Spot]) {
             ] {
                 n.put(&format!("{c}{k}"), &v);
             }
-            if s.kind == retouch::Kind::Smart {
-                n.put(&format!("{c}Seed"), &seed(&x, &y));
+            if s.kind == retouch::Kind::Smart || s.moved {
+                n.put(&format!("{c}Seed"), &seed(&x, &y, if s.kind == retouch::Kind::Smart { s.variant } else { MOVED }));
             }
             let list = Node::new(format!("{r}Seq")).holding(s.strokes.iter().map(|s| write_stroke(&c, &r, s)));
             n.holding([Node::new(format!("{c}Masks")).holding([list])])
@@ -1020,6 +1035,7 @@ pub fn settle(path: &Path, age: u64) {
 pub struct Change {
     pub look: Option<Look>,
     pub stars: Option<u8>,
+    pub label: Option<u8>,
     /// Number of the settings change that should be written.
     pub age: u64,
 }
@@ -1035,6 +1051,11 @@ pub fn save(i: &Item, change: &Change) -> Result<Item, String> {
         }
         if let Some(s) = change.stars {
             d.set(XAP, "Rating", &s.to_string());
+        }
+        match change.label.map(rating::label_word) {
+            Some(Some(word)) => d.set(XAP, "Label", word),
+            Some(None) => d.remove(XAP, "Label"),
+            None => {}
         }
         d.set(XAP, "MetadataDate", &stamp());
     };
@@ -1283,6 +1304,24 @@ mod tests {
     }
 
     #[test]
+    fn variants_and_moved_things_stay_in_the_file() {
+        let mut s = Spot::new(Stroke { value: 1.0, flow: 1.0, dabs: vec![[0.4, 0.5, 0.03, 1.0]] });
+        s.variant = 7;
+        let mut spots = vec![s];
+        retouch::relocate(&mut spots, 0, [0.2, -0.1], false);
+        spots.push(Spot { kind: retouch::Kind::Clone, ..spots[1].clone() });
+        let mut d = Doc::blank();
+        d.set(CRS, "Version", "15.0");
+        write_spots(&mut d, &[], &spots);
+        let back = self::spots(&d);
+        assert_eq!(back.len(), 3);
+        for (a, b) in spots.iter().zip(&back) {
+            assert_eq!((a.kind, a.variant, a.moved, b.foreign), (b.kind, b.variant, b.moved, false));
+            assert!(a.strokes == b.strokes && (a.shift[0] - b.shift[0]).abs() < 2e-6 && (a.shift[1] - b.shift[1]).abs() < 2e-6);
+        }
+    }
+
+    #[test]
     fn remove_tool_and_point_colors_from_lightroom() {
         // Shape of a record from Lightroom; the values are made up.
         let ellipse = |x: f32| format!(r#"<crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:MaskValue="1" crs:X="{x}" crs:Y="0.5" crs:SizeX="0.02" crs:SizeY="0.02"/></rdf:Seq></crs:Masks>"#);
@@ -1409,7 +1448,7 @@ mod tests {
         let i = only(&d, "Photo 1.RAF");
         assert!(i.side.is_none() && *known(&i).unwrap() == Settings::default());
         let look = busy_look(true);
-        let new = save(&i, &Change { look: Some(look.clone()), stars: Some(3), age: 1 }).unwrap();
+        let new = save(&i, &Change { look: Some(look.clone()), stars: Some(3), age: 1, label: None }).unwrap();
         same(&look, &of(&new).look);
         // Even after reading the folder again it is the same photo with the same settings.
         let seen = only(&d, "Photo 1.RAF");
@@ -1418,7 +1457,11 @@ mod tests {
         let t = std::fs::read_to_string(d.join("Photo 1.xmp")).unwrap();
         assert!(t.contains("photoshop:SidecarForExtension=\"RAF\"") && t.contains("xmp:Rating=\"3\""));
         assert_eq!(std::fs::read(d.join("Photo 1.RAF")).unwrap(), before);
-        let new = save(&new, &Change { stars: Some(5), ..Change::default() }).unwrap();
+        let new = save(&new, &Change { stars: Some(5), label: Some(2), ..Change::default() }).unwrap();
+        assert_eq!(of(&new).label, Some(2));
+        assert!(std::fs::read_to_string(&new.side.as_ref().unwrap().path).unwrap().contains("Label=\"Yellow\""));
+        let new = save(&new, &Change { label: Some(0), ..Change::default() }).unwrap();
+        assert_eq!(of(&new).label, Some(0));
         same(&look, &of(&new).look);
         assert_eq!(of(&new).stars, Some(5));
         // A damaged file is not overwritten.
@@ -1438,7 +1481,7 @@ mod tests {
         let picture = |p: &Path| crate::decode::system(&only(p, "a.jpg"), 300, None, &|| true).unwrap();
         let old = picture(&d);
         let look = busy_look(false);
-        let new = save(&i, &Change { look: Some(look.clone()), stars: Some(4), age: 1 }).unwrap();
+        let new = save(&i, &Change { look: Some(look.clone()), stars: Some(4), age: 1, label: None }).unwrap();
         assert!(new.id != i.id && !d.join("a.xmp").exists());
         assert_eq!(only(&d, "a.jpg").id, new.id);
         // The orientation is in EXIF or in XMP; the result on screen must be turned exactly once.
@@ -1452,7 +1495,7 @@ mod tests {
         assert!(far * 100 < want.px.len(), "{far} of {}", want.px.len());
         // A photo someone changed in the meantime is not overwritten.
         assert!(save(&i, &Change { stars: Some(1), ..Change::default() }).is_err());
-        let back = save(&new, &Change { look: Some(Look::default()), stars: None, age: 2 }).unwrap();
+        let back = save(&new, &Change { look: Some(Look::default()), stars: None, age: 2, label: None }).unwrap();
         let plain = dress(&back, &of(&back), picture(&d));
         assert!(plain.px.size == old.px.size && plain.px.px == old.px.px);
         assert_eq!(of(&back).stars, Some(4));
@@ -1467,7 +1510,7 @@ mod tests {
         img.save(d.join("a.png")).unwrap();
         let i = only(&d, "a.png");
         let look = Look { shape: Shape { orientation: 6, ..Shape::default() }, ..Look::default() };
-        let new = save(&i, &Change { look: Some(look), stars: None, age: 1 }).unwrap();
+        let new = save(&i, &Change { look: Some(look), stars: None, age: 1, label: None }).unwrap();
         let raw = crate::decode::system(&new, 300, None, &|| true).unwrap();
         assert_eq!(dress(&new, &of(&new), raw).px.size, [40, 60]);
         std::fs::remove_dir_all(&d).unwrap();

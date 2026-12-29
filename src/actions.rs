@@ -4,7 +4,7 @@ use crate::lang::{self, mark, tr, trf};
 use crate::app::{App, Sort};
 use crate::kit::{self, TEXT};
 use crate::pick::{Gone, Step, rename_set};
-use crate::rating::{Flag, Stars};
+use crate::rating::{Flag, Mark, Stars};
 use crate::edit::Look;
 use crate::scan::{self, Item};
 use crate::settings::{self, Change};
@@ -19,11 +19,19 @@ pub enum Outcome {
     /// Photos before and after; `true` when it can be taken back.
     Renamed(Vec<(Arc<Item>, Arc<Item>)>, bool),
     /// The settings are written next to the photo or into it.
-    Written { old: Arc<Item>, new: Result<Arc<Item>, String>, stars: Option<u8>, age: u64 },
+    Written { old: Arc<Item>, new: Result<Arc<Item>, String>, stars: Option<u8>, label: Option<u8>, age: u64 },
     Trashed(Cleared),
     /// Files returned from the Trash, their flags and how many could not be returned.
     Restored(Vec<Gone>, Vec<(PathBuf, Flag)>, usize),
     Saved(PathBuf),
+    Cards(Vec<PathBuf>),
+    Grouped(u64, std::collections::HashMap<u64, crate::similar::Place>),
+    /// Estimated sharpness of a photo.
+    Measured(u64, f32),
+    /// The picture with marks and which photo it is for.
+    Marked((u64, u64, crate::compare::Marked), Option<crate::mac::Pixels>),
+    Surveyed(PathBuf, Result<crate::import::Survey, String>),
+    Imported(Result<crate::import::Report, String>),
     Said(String),
 }
 
@@ -67,9 +75,13 @@ pub enum Act {
     PasteLook,
     /// Keeps zoom between photos.
     Hold,
+    /// Photos side by side.
+    Compare,
+    Mark(crate::compare::Marked),
     Help,
     Reveal,
     Rate(u8),
+    Label(u8),
     Sort(Sort),
     Filter(Stars),
 }
@@ -85,9 +97,45 @@ pub struct Rename {
     item: Arc<Item>,
     /// The photo and the JPG hidden behind it.
     files: Vec<Arc<Item>>,
+    /// More photos at once: the text is a pattern.
+    many: Vec<Arc<Item>>,
     /// Name without the extension; the extension does not change.
     text: String,
     fresh: bool,
+}
+
+/// New names by a pattern. Files of one shot (RAW and JPG) get the same number and stay a pair.
+fn names_by(pattern: &str, list: &[(Arc<Item>, Option<String>)]) -> Result<Vec<(Arc<Item>, String)>, &'static str> {
+    let mut numbers: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+    let key = |i: &Item| i.path.with_extension("");
+    for (i, _) in list {
+        let next = numbers.len() + 1;
+        numbers.entry(key(i)).or_insert(next);
+    }
+    let width = numbers.len().to_string().len().max(3);
+    let mut used = HashSet::new();
+    let mut out = Vec::with_capacity(list.len());
+    for (i, taken) in list {
+        // "2024:05:01 12:33:10"
+        let digits: Vec<u32> = taken.iter().flat_map(|t| t.split([':', ' ', '.'])).filter_map(|p| p.parse().ok()).collect();
+        let [y, mo, d, h, mi, s] = match digits[..] {
+            [y, mo, d, h, mi, s, ..] if y > 1980 => [y, mo, d, h, mi, s],
+            _ => kit::local_time(i.modified).map_or([0; 6], |[y, mo, d, h, mi]| [y, mo, d, h, mi, 0]),
+        };
+        let stem = i.name.rsplit_once('.').map_or(i.name.as_str(), |x| x.0);
+        let text = pattern
+            .replace("{date}", &format!("{y:04}-{mo:02}-{d:02}"))
+            .replace("{time}", &format!("{h:02}{mi:02}{s:02}"))
+            .replace("{n}", &format!("{:0width$}", numbers[&key(i)]))
+            // The old name goes last, it could contain a mark itself.
+            .replace("{name}", stem);
+        let name = new_name(&i.name, &text)?;
+        if !used.insert(i.path.with_file_name(&name).to_string_lossy().to_lowercase()) {
+            return Err(tr("Two photos would have the same name. Add {n}, the number."));
+        }
+        out.push((i.clone(), name));
+    }
+    Ok(out)
 }
 
 /// Checks the new name and adds the extension.
@@ -242,7 +290,7 @@ impl App {
 
     /// Is a window open that has the keys for itself?
     pub fn asking(&self) -> bool {
-        self.renaming.is_some() || self.doomed.is_some() || self.clearing.is_some() || self.help
+        self.renaming.is_some() || self.doomed.is_some() || self.clearing.is_some() || self.help || self.form.is_some() || self.imported.is_some()
     }
 
     /// Short message at the bottom of the window.
@@ -269,12 +317,19 @@ impl App {
                         self.rescan();
                     }
                 }
+                Outcome::Grouped(folder, g) => self.grouped(folder, g),
+                Outcome::Measured(id, s) => self.measured(id, s),
+                Outcome::Marked(key, px) => self.marked_done(key, px),
+                Outcome::Cards(c) => self.cards_changed(c),
+                Outcome::Surveyed(from, s) => self.surveyed(&from, s),
+                Outcome::Imported(r) => self.imported(r),
                 Outcome::Trashed(c) => self.cleared(c),
                 Outcome::Restored(gone, flags, failed) => self.restored(gone, flags, failed),
-                Outcome::Written { old, new, stars, age } => self.written(&old, new, stars, age),
+                Outcome::Written { old, new, stars, label, age } => self.written(&old, new, [(Mark::Stars, stars), (Mark::Label, label)], age),
                 Outcome::Renamed(list, undo) => {
                     if undo {
-                        let back = list.iter().map(|(old, new)| (old.name.clone(), new.path.clone())).collect();
+                        // From the last one, a name may have been freed by the one before it.
+                        let back = list.iter().rev().map(|(old, new)| (old.name.clone(), new.path.clone())).collect();
                         self.remember(Step::Rename(back));
                     }
                     for (old, new) in &list {
@@ -282,7 +337,9 @@ impl App {
                     }
                     self.reveal = true;
                     self.refresh();
-                    if let Some((_, new)) = list.first() {
+                    if list.len() > 2 {
+                        self.say(trf("Renamed: {}", &[&lang::count(list.len(), "file|files")]));
+                    } else if let Some((_, new)) = list.first() {
                         self.say(trf("Renamed to {}", &[&new.name]));
                     }
                 }
@@ -337,6 +394,7 @@ impl App {
     fn swap(&mut self, old: &Item, new: &Arc<Item>) {
         if old.id != new.id {
             self.unsaved = !self.ratings.set(new, self.ratings.get(old));
+            self.ratings.set_mark(Mark::Label, new, self.ratings.label(old));
             if let Some(m) = self.meta.get(&old.id).cloned() {
                 self.meta.insert(new.id, m);
             }
@@ -345,6 +403,18 @@ impl App {
             let f = self.ratings.flag(&old.path);
             self.ratings.set_flag(&new.path, f);
             self.ratings.set_flag(&old.path, Flag::None);
+        }
+        if let Some(p) = self.prints.remove(&old.id) {
+            self.prints.insert(new.id, p);
+        }
+        if let Some(g) = self.groups.remove(&old.id) {
+            self.groups.insert(new.id, g);
+        }
+        if let Some(c) = &mut self.compare {
+            c.items.iter_mut().filter(|i| i.id == old.id).for_each(|i| *i = new.clone());
+            if let Some(s) = c.sharp.remove(&old.id) {
+                c.sharp.insert(new.id, s);
+            }
         }
         if self.picked.remove(&old.id) {
             self.picked.insert(new.id);
@@ -365,20 +435,20 @@ impl App {
         self.loader.put(item, tex, size, sharp, age);
         let stars = Some(self.ratings.get(item)).filter(|s| *s > 0);
         if !self.keep_settings {
-            self.saver.send(item, Change { look: Some(look), stars, age });
+            self.saver.send(item, Change { look: Some(look), stars, age, ..Change::default() });
         }
     }
 
-    fn written(&mut self, old: &Arc<Item>, new: Result<Arc<Item>, String>, stars: Option<u8>, age: u64) {
+    fn written(&mut self, old: &Arc<Item>, new: Result<Arc<Item>, String>, marks: [(Mark, Option<u8>); 2], age: u64) {
         match new {
             Ok(new) => {
                 self.swap(old, &new);
                 self.thumbs.saved(old.id, new.id, new.stamp());
                 self.loader.saved(old.id, new.id, new.stamp());
-                if let Some(s) = stars {
+                for (m, s) in marks {
                     // A newer rating may have come while this one was being written.
-                    if self.ratings.get(&new) == s {
-                        self.ratings.written(&new, s);
+                    if let Some(s) = s.filter(|s| self.ratings.mark(m, &new) == *s) {
+                        self.ratings.written(m, &new, s);
                     }
                 }
                 settings::settle(&old.path, age);
@@ -417,10 +487,15 @@ impl App {
                 *a = Some(Act::Rate(n));
                 ui.close();
             }
+            if let Some(n) = kit::label_buttons(ui, self.label_of(item)) {
+                *a = Some(Act::Label(n));
+                ui.close();
+            }
             flag_rows(ui, a);
             ui.separator();
             ui.add_enabled_ui(self.copied.is_some(), |ui| row(ui, a, tr("Paste edits"), "⇧⌘V", Act::PasteLook));
             row(ui, a, tr("Copy"), "⌘C", Act::Copy);
+            row(ui, a, tr("Compare side by side"), "C", Act::Compare);
             ui.separator();
             row(ui, a, if item.remote { tr("Delete") } else { tr("Move to Trash") }, "⌘⌫", Act::Trash);
             return act;
@@ -462,7 +537,12 @@ impl App {
             *a = Some(Act::Rate(n));
             ui.close();
         }
+        if let Some(n) = kit::label_buttons(ui, self.label_of(item)) {
+            *a = Some(Act::Label(n));
+            ui.close();
+        }
         flag_rows(ui, a);
+        row(ui, a, tr("Compare side by side"), "C", Act::Compare);
         ui.separator();
         row(ui, a, tr("Edit…"), "E", Act::Edit(First::None));
         ui.menu_button(tr("Rotate and crop"), |ui| {
@@ -497,6 +577,8 @@ impl App {
         if full {
             ui.separator();
             row(ui, a, tr("Photo details"), "I", Act::Info);
+            row(ui, a, tr("Mark sharp places and the focus point"), "F", Act::Mark(crate::compare::Marked::Focus));
+            row(ui, a, tr("Mark overexposure and black"), "J", Act::Mark(crate::compare::Marked::Lost));
             row(ui, a, tr("Keyboard shortcuts"), "?", Act::Help);
         }
         act
@@ -521,10 +603,16 @@ impl App {
             if i.consume_key(Modifiers::COMMAND, Key::Z) {
                 return Some(Act::Undo);
             }
+            if i.consume_key(Modifiers::NONE, Key::C) {
+                return Some(Act::Compare);
+            }
             for (k, f) in [(Key::P, Flag::Kept), (Key::X, Flag::Rejected), (Key::U, Flag::None)] {
                 if i.consume_key(Modifiers::NONE, k) {
                     return Some(Act::Flag(f));
                 }
+            }
+            if let Some(n) = i.events.iter().rev().find_map(kit::label_event) {
+                return Some(Act::Label(n));
             }
             i.consume_key(Modifiers::NONE, Key::E).then_some(Act::Edit(First::None))
         })
@@ -536,6 +624,7 @@ impl App {
         let many = if v.is_some() { vec![item.clone()] } else { self.targets(item) };
         match (act, v) {
             (Act::Rate(n), _) => self.rate(&many, n),
+            (Act::Label(n), _) => self.label(&many, n),
             (Act::Flag(f), Some(v)) => {
                 self.flag(&many, f);
                 v.decided(f, self.view.len());
@@ -556,6 +645,7 @@ impl App {
                 self.say(if self.set.hold { tr("Zoom stays when moving to another photo") } else { tr("Another photo opens whole again") });
             }
             (Act::Help, _) => self.help = true,
+            (Act::Compare, None) => self.start_compare(ctx, item),
             (Act::Copy, _) => {
                 let paths: Vec<_> = many.iter().map(|i| i.path.clone()).collect();
                 self.say(match (crate::mac::copy_files(&paths), many.len()) {
@@ -566,7 +656,10 @@ impl App {
             }
             (Act::Rename, _) => {
                 let text = item.name.rsplit_once('.').map_or("", |x| x.0).to_owned();
-                self.renaming = Some(Rename { item: item.clone(), files: self.files(&[item.clone()]), text, fresh: true });
+                let several = many.len() > 1;
+                let text = if several { "{date} {n}".to_owned() } else { text };
+                let files = self.files(if several { &many } else { std::slice::from_ref(item) });
+                self.renaming = Some(Rename { item: item.clone(), files, many: if several { many } else { Vec::new() }, text, fresh: true });
             }
             (Act::Trash, _) => {
                 self.discard(ctx, &many);
@@ -602,6 +695,7 @@ impl App {
             (Act::Slides, Some(v)) => v.toggle_slides(),
             (Act::Strip, Some(v)) => v.strip_pinned = !v.strip_pinned,
             (Act::Info, Some(v)) => v.info = !v.info,
+            (Act::Mark(m), Some(v)) => v.mark = if v.mark == Some(m) { None } else { Some(m) },
             _ => {}
         }
     }
@@ -618,9 +712,65 @@ impl App {
         });
     }
 
+    fn rename_many(&mut self, ctx: &egui::Context) {
+        let Some(mut r) = self.renaming.take() else { return };
+        let (mut go, mut stop) = (false, false);
+        let list: Vec<_> =
+            r.files.iter().map(|i| (i.clone(), self.meta.get(&i.id).and_then(|m| m.taken.clone()))).collect();
+        let modal = egui::Modal::new(egui::Id::unique("rename-many")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            let title = trf("Rename: {}", &[&lang::count(r.many.len(), "photo|photos")]);
+            ui.label(egui::RichText::new(title).size(15.0).strong());
+            ui.add_space(6.0);
+            let e = ui.add(egui::TextEdit::singleline(&mut r.text).desired_width(f32::INFINITY));
+            if std::mem::take(&mut r.fresh) {
+                e.request_focus();
+            }
+            go = e.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.horizontal(|ui| {
+                for (mark, label) in [("{name}", tr("Old name")), ("{date}", tr("Date")), ("{time}", tr("Time")), ("{n}", tr("Number"))] {
+                    if ui.small_button(label).on_hover_text(mark).clicked() {
+                        r.text.push_str(mark);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            let made = names_by(&r.text, &list);
+            match &made {
+                Ok(n) => {
+                    for (old, new) in n.iter().take(3) {
+                        ui.label(egui::RichText::new(format!("{}  →  {new}", old.name)).size(12.0).weak());
+                    }
+                }
+                Err(t) => {
+                    ui.label(egui::RichText::new(*t).size(12.0).color(kit::REJECTED));
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                go |= ui.add_enabled(made.is_ok(), egui::Button::new(tr("Rename"))).clicked();
+                stop = ui.button(tr("Cancel")).clicked();
+            });
+        });
+        if go && let Ok(mut list) = names_by(&r.text, &list) {
+            list.retain(|(i, name)| i.name != *name);
+            if !list.is_empty() {
+                self.in_background(ctx, move || match rename_set(&list) {
+                    Ok(done) => Outcome::Renamed(done, true),
+                    Err(t) => Outcome::Said(t),
+                });
+            }
+        } else if !stop && !modal.should_close() {
+            r.fresh |= go;
+            self.renaming = Some(r);
+        }
+    }
+
     /// Rename window and the short message; drawn above everything else.
     pub fn overlays(&mut self, ctx: &egui::Context) {
-        if let Some(mut r) = self.renaming.take() {
+        if self.renaming.as_ref().is_some_and(|r| !r.many.is_empty()) {
+            self.rename_many(ctx);
+        } else if let Some(mut r) = self.renaming.take() {
             let mut go = false;
             let mut stop = false;
             let modal = egui::Modal::new(egui::Id::unique("rename")).show(ctx, |ui| {
@@ -663,6 +813,7 @@ impl App {
             }
         }
         self.help_window(ctx);
+        self.import_windows(ctx);
         if let Some(items) = self.clearing.take() {
             let (mut go, mut stop) = (false, false);
             let modal = egui::Modal::new(egui::Id::unique("clear")).show(ctx, |ui| {
@@ -747,7 +898,7 @@ impl App {
     }
 }
 
-const BROWSING: [(&str, &str); 9] = [
+const BROWSING: [(&str, &str); 10] = [
     ("⌘ + click, ⇧ + click", mark("Select more photos")),
     ("⌘A", mark("Select all")),
     ("⇧ + ← → ↑ ↓", mark("Extend the selection")),
@@ -755,26 +906,31 @@ const BROWSING: [(&str, &str); 9] = [
     ("⌘ + −", mark("Thumbnail size")),
     ("⌘F", mark("Search by name")),
     ("⌘↑", mark("Up one folder")),
+    ("⌘I", mark("Import from a card")),
     ("Tab", mark("Between folders and photos")),
     ("Esc", mark("Cancel the selection")),
 ];
-const BOTH: [(&str, &str); 9] = [
+const BOTH: [(&str, &str); 11] = [
     ("0 – 5", mark("Rating")),
+    ("6 – 9", mark("Color label")),
     ("P", mark("Keep")),
     ("X", mark("Reject")),
     ("U", mark("Clear the mark")),
+    ("C", mark("Compare side by side")),
     ("⌘Z", mark("Undo")),
     ("⌘⌫", mark("Move to Trash")),
     ("E", mark("Edit")),
     ("⇧⌘C, ⇧⌘V", mark("Copy and paste edits")),
     ("⌘C", mark("Copy")),
 ];
-const VIEWING: [(&str, &str); 8] = [
+const VIEWING: [(&str, &str); 10] = [
     ("← →", mark("Previous and next photo")),
     ("Z", mark("Actual size (100%)")),
     ("+ −", mark("Zoom in and out")),
     ("K", mark("Keep zoom between photos")),
     ("I", mark("Photo details")),
+    ("F", mark("Mark sharp places and the focus point")),
+    ("J", mark("Mark overexposure and black")),
     ("T", mark("Filmstrip")),
     ("S", mark("Slideshow")),
     ("Esc", mark("Back to the browser")),
@@ -837,6 +993,16 @@ fn row(ui: &mut egui::Ui, out: &mut Option<Act>, name: &str, key: &str, a: Act) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_names_by_a_pattern() {
+        let item = |n: &str| (Arc::new(scan::make_item(format!("/a/{n}").into(), 1, 1, 1, 1, false).unwrap()), Some("2024:05:01 12:33:10".to_owned()));
+        let list = [item("x{n}.arw"), item("x{n}.jpg"), item("y.jpg")];
+        let names = |p: &str| names_by(p, &list).map(|v| v.into_iter().map(|x| x.1).collect::<Vec<_>>());
+        assert_eq!(names("{date} {n}").unwrap(), ["2024-05-01 001.arw", "2024-05-01 001.jpg", "2024-05-01 002.jpg"]);
+        assert_eq!(names("{time}_{name}").unwrap(), ["123310_x{n}.arw", "123310_x{n}.jpg", "123310_y.jpg"]);
+        assert!(names("same").is_err() && names("a/{n}").is_err() && names("").is_err());
+    }
 
     #[test]
     fn renaming_is_careful() {

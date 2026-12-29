@@ -31,6 +31,8 @@ pub enum Hold {
     Source,
     /// The line between the original and the edited photo.
     Split,
+    /// A thing being moved elsewhere.
+    Thing,
 }
 
 // ---------------------------------------------------------------- layers
@@ -282,6 +284,14 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, area: Rect, meanwhile: Option<(eg
                     ui.set_cursor_icon(CursorIcon::Crosshair);
                 }
             }
+            Tool::Thing => {
+                if let Some(q) = resp.interact_pointer_pos().filter(|q| resp.clicked() && !e.seeking && photo.contains(*q)) {
+                    e.seek(view.at(q), true);
+                }
+                if resp.hovered() {
+                    ui.set_cursor_icon(CursorIcon::Crosshair);
+                }
+            }
             Tool::Hand => {}
         }
     }
@@ -300,6 +310,10 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, area: Rect, meanwhile: Option<(eg
         Tool::Hand if e.show_mask && e.untouched() => tr("The layer applies to the red places. Now move the sliders on the left."),
         Tool::Line if e.layer().is_none() => tr("Drag across the photo: the edit is strongest where you start"),
         Tool::Round if e.layer().is_none() => tr("Drag on the photo from the center of the circle"),
+        Tool::Remove if e.carry.is_some() => tr("Drag the thing to its new place"),
+        Tool::Remove | Tool::Thing if e.seeking => tr("Looking for the object…"),
+        Tool::Thing => tr("Click a person or a thing, a layer only for it is made"),
+        Tool::Remove if e.look.spots.is_empty() && e.prefs.object => tr("Click a thing or a person that should disappear"),
         Tool::Remove if e.look.spots.is_empty() => tr("Paint over what should disappear from the photo"),
         Tool::Pick => tr("Click the color you want to change"),
         Tool::White => tr("Click a place that should be gray or white"),
@@ -690,6 +704,31 @@ fn blot(p: &Painter, v: &View, dabs: &[[f32; 4]], c: Color32) {
 fn remove(ui: &egui::Ui, e: &mut Editor, resp: &Response, p: &Painter, v: &View) {
     const RED: Color32 = Color32::from_rgb(255, 84, 60);
     let m = mouse(ui, resp);
+    if let Some(keep) = e.carry {
+        let Some(s) = e.spot.and_then(|i| e.look.spots.get(i)) else {
+            e.carry = None;
+            return;
+        };
+        let here = m.at.map(|q| v.at(q));
+        if m.pressed && let Some(h) = here {
+            e.hold = Some((Hold::Thing, h));
+        }
+        let by = match (e.hold, here) {
+            (Some((Hold::Thing, from)), Some(h)) => [h[0] - from[0], h[1] - from[1]],
+            _ => [0.0; 2],
+        };
+        for s in s.strokes.iter() {
+            blot(p, v, &s.dabs, RED);
+            let there: Vec<_> = s.dabs.iter().map(|d| [d[0] + by[0], d[1] + by[1], d[2], d[3]]).collect();
+            blot(p, v, &there, ACCENT);
+        }
+        ui.set_cursor_icon(if m.down { CursorIcon::Grabbing } else { CursorIcon::Grab });
+        if !m.down && let Some((Hold::Thing, _)) = e.hold.take() && by[0].abs() + by[1].abs() > 0.003 {
+            e.carry = None;
+            e.relocate(by, keep);
+        }
+        return;
+    }
     let place = |s: &Spot| s.strokes.iter().flat_map(|s| s.dabs.first()).next().map(|d| [d[0], d[1]]);
     let marks: Vec<Option<[f32; 2]>> = e.look.spots.iter().map(place).collect();
     // The place the replacement is taken from can be dragged only for a repair with one source.
@@ -709,6 +748,11 @@ fn remove(ui: &egui::Ui, e: &mut Editor, resp: &Response, p: &Painter, v: &View)
                 e.hold = Some((Hold::Source, here));
             } else if over.is_some() {
                 e.spot = over;
+            } else if e.prefs.object {
+                e.spot = None;
+                if !e.seeking {
+                    e.seek(here, false);
+                }
             } else {
                 e.spot = None;
                 e.wet = Some(Paint { value: 1.0, flow: 1.0, dabs: vec![[here[0], here[1], r, 1.0]] });
@@ -727,6 +771,8 @@ fn remove(ui: &egui::Ui, e: &mut Editor, resp: &Response, p: &Painter, v: &View)
         }
         if on_source || over.is_some() {
             ui.set_cursor_icon(CursorIcon::PointingHand);
+        } else if m.over && e.prefs.object {
+            ui.set_cursor_icon(CursorIcon::Crosshair);
         } else if m.over {
             ring(ui, p, q, v.radius(r), 1.0, Color32::WHITE);
         }
@@ -736,7 +782,7 @@ fn remove(ui: &egui::Ui, e: &mut Editor, resp: &Response, p: &Painter, v: &View)
         if let Some(mut w) = e.wet.take() {
             // The stroke is written to the file to this many places; the same replacement is then found after opening.
             w.dabs.iter_mut().flatten().for_each(|x| *x = (*x * 1e6).round() / 1e6);
-            Arc::make_mut(&mut e.look.spots).push(Spot::new(w));
+            Arc::make_mut(&mut e.look.spots).push(Spot::best(w));
         }
     }
     if let Some(w) = &e.wet {

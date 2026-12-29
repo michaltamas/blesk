@@ -337,6 +337,11 @@ fn part_info(i: &Item) -> Option<Info> {
     (x.camera.is_some() && x.size[0] > 0).then_some(x)
 }
 
+/// Where the camera focused.
+pub fn focus(i: &Item) -> Vec<crate::focus::Spot> {
+    has_header(i).then(|| Reader::open(&i.path, disk::HEAD_META)).flatten().map_or(Vec::new(), |r| crate::focus::read(&r))
+}
+
 /// Capture date and dimensions; the start of the file is enough for them.
 pub fn meta(i: &Item) -> Option<Meta> {
     let r = Reader::open(&i.path, disk::HEAD_META)?;

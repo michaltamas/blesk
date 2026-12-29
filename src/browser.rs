@@ -106,13 +106,19 @@ impl App {
             }
             ui.add_space(8.0);
 
-            let right = 310.0;
+            let right = 390.0;
             let width = (ui.available_width() - right).max(80.0);
             ui.allocate_ui_with_layout(vec2(width, 26.0), Layout::left_to_right(Align::Center), |ui| {
                 self.path_bar(ui, width);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.language_button(ui);
+                let card = !self.cards.is_empty() && self.job.is_none();
+                let color = if card { ACCENT } else { TEXT };
+                let b = ui.add_enabled(self.job.is_none(), egui::Button::new(egui::RichText::new(tr("Import…")).color(color)));
+                if b.on_hover_text(tr("Copies photos from a card into folders by date, with a backup (⌘I)")).clicked() {
+                    self.start_import(&ui.ctx().clone());
+                }
                 if ui.button("?").on_hover_text(tr("Keyboard shortcuts")).clicked() {
                     self.help = true;
                 }
@@ -243,13 +249,16 @@ impl App {
             ui.label(egui::RichText::new(tr("Show")).color(WEAK));
             let mut filter = self.filter;
             let now = Filter::ALL.iter().find(|f| f.0 == filter).map_or("", |f| tr(f.1));
-            egui::ComboBox::from_id_salt("filter").selected_text(now).width(110.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("filter").selected_text(now).width(110.0).height(420.0).show_ui(ui, |ui| {
                 for (f, label) in Filter::ALL {
                     ui.selectable_value(&mut filter, f, tr(label));
                 }
             });
             if filter != self.filter {
                 self.filter = filter;
+                if filter == Filter::Similar && !self.set.similar {
+                    self.show_similar(true);
+                }
                 self.reset_scroll = true;
                 self.refresh();
             }
@@ -291,6 +300,19 @@ impl App {
                 self.refresh();
             }
 
+            let mut similar = self.set.similar;
+            if ui
+                .checkbox(&mut similar, tr("Similar shots##checkbox"))
+                .on_hover_text(tr("Joins bursts and repeated shots. The C key compares them side by side."))
+                .changed()
+            {
+                self.show_similar(similar);
+                if !similar && self.filter == Filter::Similar {
+                    self.filter = Filter::All;
+                }
+                self.refresh();
+            }
+
             // In a narrow window the slider gives way, ⌘ with the wheel still works.
             if self.set.grid && ui.available_width() > 205.0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -323,6 +345,7 @@ impl App {
                 let t = trf("Selected: {}", &[&lang::count(self.picked.len(), "photo|photos")]);
                 ui.label(egui::RichText::new(format!("{t}  ·  {}", kit::bytes(size))).size(12.0).color(ACCENT));
             }
+            self.import_status(ui);
             if self.rejected > 0 {
                 let t = trf("Clear away rejected ({})…", &[&self.rejected]);
                 if ui.add(egui::Button::new(egui::RichText::new(t).size(12.0)).small()).clicked() {
@@ -338,6 +361,8 @@ impl App {
                     tr("Checking for changes on the network disk…")
                 } else if self.scanning {
                     tr("Searching folders…")
+                } else if self.comparing_shots() {
+                    tr("Looking for similar shots…")
                 } else if self.indexing() {
                     tr("Reading photo details…")
                 } else {
@@ -360,6 +385,8 @@ impl App {
             tr("This folder can't be opened. Check that the app is allowed to access it.")
         } else if !self.search.is_empty() {
             tr("No photo matches your search.")
+        } else if self.filter == Filter::Similar && self.comparing_shots() {
+            tr("Looking for similar shots…")
         } else if self.items.is_empty() {
             tr("There are no photos in this folder. Pick another one on the left or drop it here.")
         } else {
@@ -424,6 +451,13 @@ impl App {
                 let r = Rect::from_min_size(min + vec2(extra, 0.0), vec2(cell, cell));
                 let whole = r.with_max_y(r.bottom() + LABEL).expand2(vec2(3.0, 1.0));
                 let chosen = self.chosen(i);
+                let near = i.checked_sub(folders).and_then(|k| self.groups.get(&self.view[k].id)).copied();
+                if let Some(g) = near {
+                    // Neighbors from one group stand on a common strip.
+                    let r = Rect::from_min_size(min - vec2(GAP * 0.5, 2.0), vec2(step_x, step_y - 5.0));
+                    let tone = if g.group % 2 == 0 { Color32::from_rgb(38, 46, 58) } else { Color32::from_rgb(52, 46, 38) };
+                    p.rect_filled(r, 0.0, tone);
+                }
                 if chosen {
                     p.rect_filled(whole, 5.0, PICKED);
                 }
@@ -445,9 +479,15 @@ impl App {
                     if item.kind == Kind::Raw && cell >= 90.0 {
                         badge(&p, pic.shrink(4.0), self.pairs.get(&item.id).map(|j| j.ext.as_str()));
                     }
+                    if let Some(g) = near.filter(|_| cell >= 90.0) {
+                        let b = Rect::from_min_size(pic.right_bottom() - vec2(38.0, 20.0), vec2(34.0, 16.0));
+                        p.rect_filled(b, 3.0, Color32::from_black_alpha(165));
+                        p.text(b.center(), Align2::CENTER_CENTER, format!("{}/{}", g.at + 1, g.of), kit::font(10.5), TEXT);
+                    }
                     let corner = pic.left_bottom() + vec2(3.0, -3.0);
                     kit::star_tag(&p, corner, self.stars_of(&item), (cell / 9.0).clamp(9.0, 16.0));
                     kit::flag_tag(&p, pic, self.ratings.flag(&item.path), (cell / 7.0).clamp(12.0, 24.0));
+                    kit::label_strip(&p, pic, self.label_of(&item), 4.0);
                     kit::text_in(&p, label, Align2::CENTER_CENTER, &item.name, 12.0, TEXT);
                 }
             }
@@ -580,6 +620,9 @@ impl App {
                 let item = self.view[i - folders].clone();
                 let small = self.paint_thumb(&p, pic, &item, Tier::Mini);
                 kit::flag_tag(&p, small, self.ratings.flag(&item.path), 12.0);
+                if let Some(c) = kit::label_color(self.label_of(&item)) {
+                    p.rect_filled(Rect::from_min_size(r.min + vec2(5.0, 6.0), vec2(4.0, ROW - 12.0)), 1.5, c);
+                }
                 write(0, &item.name, TEXT);
                 let raw = item.kind == Kind::Raw;
                 let ext = item.ext.to_uppercase();
@@ -740,6 +783,9 @@ impl App {
         let cmd = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
         if cmd(Key::F) {
             self.focus_search = true;
+        }
+        if cmd(Key::I) {
+            self.start_import(ctx);
         }
         if cmd(Key::ArrowUp) {
             self.go_up();

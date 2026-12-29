@@ -153,7 +153,7 @@ pub fn turned(o: u16, [u, v]: [f32; 2]) -> [f32; 2] {
     }
 }
 
-fn unturned(o: u16, p: [f32; 2]) -> [f32; 2] {
+pub fn unturned(o: u16, p: [f32; 2]) -> [f32; 2] {
     // Turning right and left are inverses of each other, the rest are their own inverses.
     turned(match o { 6 => 8, 8 => 6, o => o }, p)
 }

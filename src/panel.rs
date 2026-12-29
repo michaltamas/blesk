@@ -7,6 +7,7 @@ use crate::edit::{self, Extra, Look, Spline, WHOLE};
 use crate::editor::{Editor, Hist, Kind, Press, RATIOS, Tab, Tool};
 use crate::kit::{self, ACCENT, BG, HOVER, Icon, LINE, PANEL, RAISED, TEXT, WEAK, icon_button};
 use crate::mask::{Area, Local, Part};
+use crate::model;
 use crate::retouch;
 use crate::stage;
 use crate::thumbs::Tier;
@@ -601,6 +602,10 @@ fn layers(ui: &mut Ui, e: &mut Editor) {
                     }
                     ui.close();
                 }
+            }
+            if ui.button(tr("Object – click a person or a thing")).clicked() {
+                e.take(Tool::Thing);
+                ui.close();
             }
             if ui.button(tr("By color – click it with the picker")).clicked() {
                 e.take(Tool::Pick);
@@ -1449,6 +1454,49 @@ fn shape_tab(ui: &mut Ui, e: &mut Editor) {
     }
 }
 
+/// The offer to download the better fill and how the download goes.
+fn better_fill(ui: &mut Ui, e: &mut Editor) {
+    match model::ended() {
+        Some(Ok(true)) => {
+            e.modernize();
+            e.news = Some(tr("The better fill is ready").into());
+        }
+        Some(Err(why)) => e.news = Some(why),
+        _ => {}
+    }
+    ui.add_space(4.0);
+    if let Some(j) = model::job() {
+        let share = j.share();
+        note(ui, &if share < 1.0 {
+            trf("Downloading the better fill: {}{}", &[&(share * 100.0).floor(), &lang::percent()])
+        } else {
+            tr("Preparing the better fill for this Mac…").to_owned()
+        });
+        ui.add(egui::ProgressBar::new(share).desired_height(8.0).fill(ACCENT));
+        if ui.small_button(tr("Stop")).clicked() {
+            j.stop();
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    } else if model::ready() {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("Better fill is on")).size(12.0).color(WEAK));
+            let tip = trf("Frees up {} MB. What is already filled stays.", &[&model::MEGABYTES]);
+            if ui.small_button(tr("Delete it")).on_hover_text(tip).clicked() {
+                model::remove();
+            }
+        });
+    } else {
+        note(ui, &trf(
+            "The better fill continues lines and textures, so larger things disappear cleanly too. It is downloaded once ({} MB) and then works without the internet, photos never leave your Mac.",
+            &[&model::MEGABYTES],
+        ));
+        if ui.button(tr("Download the better fill")).clicked() {
+            model::download(ui.ctx());
+        }
+    }
+    ui.add_space(4.0);
+}
+
 fn fix_tab(ui: &mut Ui, e: &mut Editor) {
     let many = e.look.spots.len();
     if section(ui, tr("Remove from the photo"), many > 0, |ui| {
@@ -1459,7 +1507,18 @@ fn fix_tab(ui: &mut Ui, e: &mut Editor) {
             e.take(if e.tool == Tool::Remove { Tool::Hand } else { Tool::Remove });
         }
         ui.add_space(3.0);
-        size(ui, &mut e.prefs.fix);
+        if let Some(n) = choice(ui, &[tr("Brush"), tr("Whole object")], e.prefs.object as usize) {
+            e.prefs.object = n == 1;
+            if e.tool != Tool::Remove {
+                e.take(Tool::Remove);
+            }
+        }
+        if e.prefs.object {
+            note(ui, tr("Click a thing or a person, Blesk finds its outline by itself."));
+        } else {
+            size(ui, &mut e.prefs.fix);
+        }
+        better_fill(ui, e);
         note(ui, &match many {
             0 => tr("Nothing has been removed yet.").to_owned(),
             n => trf(
@@ -1491,6 +1550,23 @@ fn fix_tab(ui: &mut Ui, e: &mut Editor) {
             if power != s.opacity {
                 Arc::make_mut(&mut e.look.spots)[i].opacity = power;
             }
+        }
+        if s.kind == retouch::Kind::Smart && !s.foreign {
+            ui.add_space(3.0);
+            if ui.button(tr("Try another fill")).clicked() {
+                Arc::make_mut(&mut e.look.spots)[i].variant = s.another();
+            }
+            ui.horizontal(|ui| {
+                for (label, keep) in [(tr("Move elsewhere"), false), (tr("Duplicate"), true)] {
+                    if ui.add(egui::Button::new(label).selected(e.carry == Some(keep))).clicked() {
+                        if e.tool != Tool::Remove {
+                            e.take(Tool::Remove);
+                            e.spot = Some(i);
+                        }
+                        e.carry = if e.carry == Some(keep) { None } else { Some(keep) };
+                    }
+                }
+            });
         }
         ui.add_space(3.0);
         remove = ui.button(tr("Put the original back (⌫)")).clicked();

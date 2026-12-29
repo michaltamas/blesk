@@ -700,6 +700,338 @@ pub fn trash(path: &Path) -> Option<Option<PathBuf>> {
     })
 }
 
+/// A mask of an object in the photo: size and which points belong to it.
+pub struct Object {
+    pub size: [usize; 2],
+    pub on: Vec<bool>,
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    fn CVPixelBufferLockBaseAddress(b: *const CvBuffer, flags: u64) -> i32;
+    fn CVPixelBufferUnlockBaseAddress(b: *const CvBuffer, flags: u64) -> i32;
+    fn CVPixelBufferGetBaseAddress(b: *const CvBuffer) -> *const u8;
+    fn CVPixelBufferGetBytesPerRow(b: *const CvBuffer) -> usize;
+    fn CVPixelBufferGetWidth(b: *const CvBuffer) -> usize;
+    fn CVPixelBufferGetHeight(b: *const CvBuffer) -> usize;
+    fn CVPixelBufferGetPixelFormatType(b: *const CvBuffer) -> u32;
+    fn CVPixelBufferCreate(a: Ref, w: usize, h: usize, kind: u32, options: Ref, out: *mut *mut CvBuffer) -> i32;
+}
+
+unsafe extern "C" {
+    fn CC_SHA256_Init(c: *mut Sha256) -> i32;
+    fn CC_SHA256_Update(c: *mut Sha256, data: *const u8, len: u32) -> i32;
+    fn CC_SHA256_Final(out: *mut u8, c: *mut Sha256) -> i32;
+}
+
+/// A running checksum; laid out the way the system wants it (`CC_SHA256_CTX`).
+#[repr(C)]
+pub struct Sha256 {
+    count: [u32; 2],
+    hash: [u32; 8],
+    buf: [u32; 16],
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        let mut s = Self { count: [0; 2], hash: [0; 8], buf: [0; 16] };
+        // SAFETY: the structure has the size and layout of the system's one.
+        unsafe { CC_SHA256_Init(&raw mut s) };
+        s
+    }
+
+    pub fn add(&mut self, data: &[u8]) {
+        for d in data.chunks(1 << 30) {
+            // SAFETY: the length belongs to the slice.
+            unsafe { CC_SHA256_Update(&raw mut *self, d.as_ptr(), d.len() as u32) };
+        }
+    }
+
+    pub fn finish(mut self) -> String {
+        let mut out = [0u8; 32];
+        // SAFETY: the result has exactly 32 bytes.
+        unsafe { CC_SHA256_Final(out.as_mut_ptr(), &raw mut self) };
+        out.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+#[repr(C)]
+struct CvBuffer([u8; 0]);
+
+#[repr(C)]
+struct CgImage([u8; 0]);
+
+// SAFETY: these are the names the system uses for the two types in its methods.
+unsafe impl objc2::RefEncode for CvBuffer {
+    const ENCODING_REF: objc2::Encoding = objc2::Encoding::Pointer(&objc2::Encoding::Struct("__CVBuffer", &[]));
+}
+
+// SAFETY: as above.
+unsafe impl objc2::RefEncode for CgImage {
+    const ENCODING_REF: objc2::Encoding = objc2::Encoding::Pointer(&objc2::Encoding::Struct("CGImage", &[]));
+}
+
+/// Values of a buffer with one number per point, from 0 to 255 or as stored.
+///
+/// # Safety
+/// `b` must be a live pixel buffer.
+unsafe fn plane(b: *const CvBuffer) -> Option<([usize; 2], Vec<f32>)> {
+    // SAFETY: the buffer is locked while it is read and rows are read only within their length.
+    unsafe {
+        if b.is_null() || CVPixelBufferLockBaseAddress(b, 1) != 0 {
+            return None;
+        }
+        let (w, h, row) = (CVPixelBufferGetWidth(b), CVPixelBufferGetHeight(b), CVPixelBufferGetBytesPerRow(b));
+        let (from, kind) = (CVPixelBufferGetBaseAddress(b), CVPixelBufferGetPixelFormatType(b).to_be_bytes());
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..if from.is_null() { 0 } else { h } {
+            let line = from.add(y * row);
+            match &kind {
+                b"L008" if row >= w => out.extend((0..w).map(|x| f32::from(*line.add(x)))),
+                b"L00f" if row >= w * 4 => out.extend((0..w).map(|x| line.cast::<f32>().add(x).read_unaligned())),
+                _ => break,
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(b, 1);
+        (w > 0 && out.len() == w * h).then_some(([w, h], out))
+    }
+}
+
+/// The object at a place given in fractions of the picture, found by the system (macOS 14 and newer).
+pub fn object_at(px: &Pixels, at: [f32; 2]) -> Option<Object> {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::{class, msg_send};
+    static LOADED: OnceLock<bool> = OnceLock::new();
+    // Loaded only now, starting the app must not wait for it.
+    let loaded = *LOADED.get_or_init(|| {
+        // SAFETY: a system library, the text ends with zero.
+        !unsafe { libc::dlopen(c"/System/Library/Frameworks/Vision.framework/Vision".as_ptr(), libc::RTLD_LAZY) }.is_null()
+    });
+    let kind = AnyClass::get(c"VNGenerateForegroundInstanceMaskRequest").filter(|_| loaded)?;
+    let handler = AnyClass::get(c"VNImageRequestHandler")?;
+    // SAFETY: objects live until the end of the pool or in `Owned`; the results are copied out before that.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let [w, h] = px.size;
+        let space = Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3))?;
+        let ctx = Owned::new(CGBitmapContextCreate(px.px.as_ptr().cast_mut().cast(), w, h, 8, w * 4, space.0, 5))?;
+        let img = Owned::new(CGBitmapContextCreateImage(ctx.0))?;
+        let none: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+        let made: *mut AnyObject = msg_send![handler, alloc];
+        let made: *mut AnyObject = msg_send![made, initWithCGImage: img.0.cast::<CgImage>(), options: none];
+        let made = Owned::new(made.cast_const().cast())?;
+        let handler = made.0.cast_mut().cast::<AnyObject>();
+        let ask: *mut AnyObject = msg_send![kind, new];
+        let ask_owned = Owned::new(ask.cast_const().cast())?;
+        let list: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: ask];
+        let no_error: *mut *mut AnyObject = std::ptr::null_mut();
+        let ok: Bool = msg_send![handler, performRequests: list, error: no_error];
+        if !ok.as_bool() {
+            return None;
+        }
+        let results: *mut AnyObject = msg_send![ask_owned.0.cast::<AnyObject>(), results];
+        if results.is_null() {
+            return None;
+        }
+        let first: *mut AnyObject = msg_send![results, firstObject];
+        if first.is_null() {
+            return None;
+        }
+        let all: *const CvBuffer = msg_send![first, instanceMask];
+        let ([mw, mh], labels) = plane(all)?;
+        let (cx, cy) = (at[0] * mw as f32, at[1] * mh as f32);
+        // A click just beside a thin thing means that thing too.
+        let far = mw.max(mh) as f32 * 0.015;
+        let near = |i: usize| ((i % mw) as f32 + 0.5 - cx).hypot((i / mw) as f32 + 0.5 - cy);
+        let hit = (0..labels.len()).filter(|i| labels[*i] > 0.0 && near(*i) <= far.max(1.0));
+        let label = labels[hit.min_by(|a, b| near(*a).total_cmp(&near(*b)))?] as usize;
+        let set: *mut AnyObject = msg_send![class!(NSIndexSet), indexSetWithIndex: label];
+        let mask: *const CvBuffer =
+            msg_send![first, generateScaledMaskForImageForInstances: set, fromRequestHandler: handler, error: no_error];
+        let mask = Owned::new(mask.cast())?;
+        let (size, v) = plane(mask.0.cast())?;
+        Some(Object { size, on: v.into_iter().map(|v| v > 0.12).collect() })
+    })
+}
+
+/// Core ML is loaded only when it is needed, starting the app must not wait for it.
+fn core_ml() -> Option<&'static objc2::runtime::AnyClass> {
+    static LOADED: OnceLock<bool> = OnceLock::new();
+    let loaded = *LOADED.get_or_init(|| {
+        // SAFETY: a system library, the text ends with zero.
+        !unsafe { libc::dlopen(c"/System/Library/Frameworks/CoreML.framework/CoreML".as_ptr(), libc::RTLD_LAZY) }.is_null()
+    });
+    objc2::runtime::AnyClass::get(c"MLModel").filter(|_| loaded)
+}
+
+/// Prepares a downloaded model for this Mac. Returns a temporary folder with the result.
+pub fn compile_model(from: &Path) -> Option<PathBuf> {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    let kind = core_ml()?;
+    let from = url(from)?;
+    // SAFETY: the path is copied before the pool ends.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let no_error: *mut *mut AnyObject = std::ptr::null_mut();
+        let u: *mut AnyObject = msg_send![kind, compileModelAtURL: from.0.cast::<AnyObject>(), error: no_error];
+        if u.is_null() {
+            return None;
+        }
+        let c: *const std::ffi::c_char = msg_send![u, fileSystemRepresentation];
+        (!c.is_null()).then(|| std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(c).to_bytes()).into())
+    })
+}
+
+/// A model that fills in a marked part of a picture.
+pub struct Model(Owned);
+
+const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+const GRAY: u32 = u32::from_be_bytes(*b"L008");
+
+/// A square buffer for the graphics chip; `set` writes one row of it.
+///
+/// # Safety
+/// The system framework must be loaded; `kind` has `bytes` per point.
+unsafe fn buffer(side: usize, kind: u32, bytes: usize, set: impl Fn(usize, &mut [u8])) -> Option<Owned> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    // SAFETY: the buffer is locked while it is written and rows are written only within their length.
+    unsafe {
+        let none: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+        let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"IOSurfaceProperties".as_ptr()];
+        let options: *mut AnyObject = msg_send![class!(NSDictionary), dictionaryWithObject: none, forKey: key];
+        let mut b: *mut CvBuffer = std::ptr::null_mut();
+        if CVPixelBufferCreate(null(), side, side, kind, options.cast_const().cast(), &raw mut b) != 0 {
+            return None;
+        }
+        let out = Owned::new(b.cast_const().cast())?;
+        if CVPixelBufferLockBaseAddress(b, 0) != 0 {
+            return None;
+        }
+        let (row, to) = (CVPixelBufferGetBytesPerRow(b), CVPixelBufferGetBaseAddress(b).cast_mut());
+        let ok = !to.is_null() && row >= side * bytes;
+        for y in 0..if ok { side } else { 0 } {
+            set(y, std::slice::from_raw_parts_mut(to.add(y * row), side * bytes));
+        }
+        CVPixelBufferUnlockBaseAddress(b, 0);
+        ok.then_some(out)
+    }
+}
+
+impl Model {
+    pub fn load(path: &Path) -> Option<Self> {
+        use objc2::runtime::{AnyClass, AnyObject};
+        use objc2::msg_send;
+        let kind = core_ml()?;
+        let config = AnyClass::get(c"MLModelConfiguration")?;
+        let path = url(path)?;
+        // SAFETY: both objects are owned; the model is returned autoreleased, so it is retained.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let c: *mut AnyObject = msg_send![config, new];
+            let c = Owned::new(c.cast_const().cast())?;
+            // The graphics chip starts several times faster than the neural engine and is just as fast then.
+            let () = msg_send![c.0.cast::<AnyObject>(), setComputeUnits: 1isize];
+            let no_error: *mut *mut AnyObject = std::ptr::null_mut();
+            let m: *mut AnyObject =
+                msg_send![kind, modelWithContentsOfURL: path.0.cast::<AnyObject>(), configuration: c.0.cast::<AnyObject>(), error: no_error];
+            if m.is_null() {
+                return None;
+            }
+            let m: *mut AnyObject = msg_send![m, retain];
+            Some(Self(Owned::new(m.cast_const().cast())?))
+        })
+    }
+
+    /// Fills the marked points of a square picture.
+    pub fn fill(&self, rgb: &[[u8; 3]], hole: &[bool], side: usize) -> Option<Vec<[u8; 3]>> {
+        use objc2::runtime::{AnyClass, AnyObject};
+        use objc2::{class, msg_send};
+        if rgb.len() != side * side || hole.len() != side * side {
+            return None;
+        }
+        let value = AnyClass::get(c"MLFeatureValue")?;
+        let inputs = AnyClass::get(c"MLDictionaryFeatureProvider")?;
+        // SAFETY: the buffers live until the end of the pool and the result is copied out before that.
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let picture = buffer(side, BGRA, 4, |y, row| {
+                for (to, c) in row.as_chunks_mut::<4>().0.iter_mut().zip(&rgb[y * side..]) {
+                    *to = [c[2], c[1], c[0], 255];
+                }
+            })?;
+            let mask = buffer(side, GRAY, 1, |y, row| {
+                row.iter_mut().zip(&hole[y * side..]).for_each(|(to, h)| *to = if *h { 255 } else { 0 });
+            })?;
+            let text = |t: &std::ffi::CStr| -> *mut AnyObject { msg_send![class!(NSString), stringWithUTF8String: t.as_ptr()] };
+            let all: *mut AnyObject = msg_send![class!(NSMutableDictionary), dictionary];
+            for (name, b) in [(c"image", &picture), (c"mask", &mask)] {
+                let v: *mut AnyObject = msg_send![value, featureValueWithPixelBuffer: b.0.cast::<CvBuffer>()];
+                if v.is_null() {
+                    return None;
+                }
+                let () = msg_send![all, setObject: v, forKey: text(name)];
+            }
+            let no_error: *mut *mut AnyObject = std::ptr::null_mut();
+            let given: *mut AnyObject = msg_send![inputs, alloc];
+            let given: *mut AnyObject = msg_send![given, initWithDictionary: all, error: no_error];
+            let given = Owned::new(given.cast_const().cast())?;
+            let made: *mut AnyObject = msg_send![self.0.0.cast::<AnyObject>(), predictionFromFeatures: given.0.cast::<AnyObject>(), error: no_error];
+            if made.is_null() {
+                return None;
+            }
+            let v: *mut AnyObject = msg_send![made, featureValueForName: text(c"output")];
+            if v.is_null() {
+                return None;
+            }
+            let b: *const CvBuffer = msg_send![v, imageBufferValue];
+            if b.is_null() || CVPixelBufferLockBaseAddress(b, 1) != 0 {
+                return None;
+            }
+            let (from, row) = (CVPixelBufferGetBaseAddress(b), CVPixelBufferGetBytesPerRow(b));
+            let fits = !from.is_null()
+                && (CVPixelBufferGetWidth(b), CVPixelBufferGetHeight(b), CVPixelBufferGetPixelFormatType(b)) == (side, side, BGRA)
+                && row >= side * 4;
+            let mut out = Vec::with_capacity(side * side);
+            for y in 0..if fits { side } else { 0 } {
+                let line = std::slice::from_raw_parts(from.add(y * row), side * 4);
+                out.extend(line.as_chunks::<4>().0.iter().map(|c| [c[2], c[1], c[0]]));
+            }
+            CVPixelBufferUnlockBaseAddress(b, 1);
+            fits.then_some(out)
+        })
+    }
+}
+
+/// The system window for choosing a folder. Must be called from the main thread and waits for the answer.
+pub fn choose_folder(start: Option<&Path>) -> Option<PathBuf> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    let start = start.and_then(url);
+    // SAFETY: the interface is drawn on the main thread; the path is copied before the panel is gone.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let p: *mut AnyObject = msg_send![class!(NSOpenPanel), openPanel];
+        if p.is_null() {
+            return None;
+        }
+        let () = msg_send![p, setCanChooseFiles: false];
+        let () = msg_send![p, setCanChooseDirectories: true];
+        let () = msg_send![p, setCanCreateDirectories: true];
+        let () = msg_send![p, setAllowsMultipleSelection: false];
+        if let Some(u) = &start {
+            let () = msg_send![p, setDirectoryURL: u.0.cast::<AnyObject>()];
+        }
+        let answer: isize = msg_send![p, runModal];
+        // NSModalResponseOK
+        if answer != 1 {
+            return None;
+        }
+        let u: *mut AnyObject = msg_send![p, URL];
+        if u.is_null() {
+            return None;
+        }
+        let c: *const std::ffi::c_char = msg_send![u, fileSystemRepresentation];
+        (!c.is_null()).then(|| std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(c).to_bytes()).into())
+    })
+}
+
 pub fn set_wallpaper(path: &Path) -> bool {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};

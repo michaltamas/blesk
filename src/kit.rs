@@ -22,6 +22,14 @@ pub const KEPT: Color32 = Color32::from_rgb(96, 186, 104);
 pub const REJECTED: Color32 = Color32::from_rgb(226, 84, 70);
 /// Background of a photo that is part of a larger selection.
 pub const PICKED: Color32 = Color32::from_rgb(92, 63, 32);
+/// Red, yellow, green, blue and purple label.
+pub const LABELS: [Color32; 5] = [
+    Color32::from_rgb(222, 70, 62),
+    Color32::from_rgb(236, 196, 60),
+    Color32::from_rgb(92, 176, 92),
+    Color32::from_rgb(74, 138, 222),
+    Color32::from_rgb(158, 104, 208),
+];
 pub const FOLDER: Color32 = Color32::from_rgb(122, 142, 168);
 
 pub fn setup(ctx: &egui::Context) {
@@ -375,6 +383,33 @@ pub fn flag_mark(ui: &mut Ui, f: Flag) {
     }
 }
 
+pub fn label_color(n: u8) -> Option<Color32> {
+    LABELS.get(usize::from(n).checked_sub(1)?).copied()
+}
+
+/// The label as a strip under the picture.
+pub fn label_strip(p: &Painter, pic: Rect, n: u8, height: f32) {
+    if let Some(c) = label_color(n) {
+        p.rect_filled(Rect::from_min_max(pic.left_bottom(), pic.right_bottom() + vec2(0.0, height)), 0.0, c);
+    }
+}
+
+/// Five color dots; a click on the current one takes the label away.
+pub fn label_buttons(ui: &mut Ui, now: u8) -> Option<u8> {
+    let (r, resp) = ui.allocate_exact_size(vec2(5.0 * 19.0, 24.0), Sense::click());
+    let resp = resp.on_hover_text(tr("Color label (keys 6 to 9)"));
+    let at = |q: Pos2| (((q.x - r.left()) / 19.0) as u8 + 1).min(5);
+    let over = resp.hover_pos().map(at);
+    for (i, color) in (1..=5u8).zip(LABELS) {
+        let c = pos2(r.left() + (i as f32 - 0.5) * 19.0, r.center().y);
+        ui.painter().circle_filled(c, if over == Some(i) { 7.0 } else { 5.5 }, color);
+        if i == now {
+            ui.painter().circle_stroke(c, 8.0, Stroke::new(1.6, Color32::WHITE));
+        }
+    }
+    resp.interact_pointer_pos().filter(|_| resp.clicked()).map(at)
+}
+
 /// Five clickable stars; a click on the current value clears it.
 pub fn star_buttons(ui: &mut Ui, now: u8) -> Option<u8> {
     let (r, resp) = ui.allocate_exact_size(vec2(5.0 * 19.0, 26.0), Sense::click());
@@ -394,7 +429,7 @@ pub fn star_buttons(ui: &mut Ui, now: u8) -> Option<u8> {
 }
 
 fn digit(k: Key) -> Option<u8> {
-    [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5]
+    [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9]
         .iter()
         .position(|x| *x == k)
         .map(|n| n as u8)
@@ -407,6 +442,15 @@ pub fn star_key(ctx: &egui::Context) -> Option<u8> {
 }
 
 fn star_event(e: &Event) -> Option<u8> {
+    number_event(e).filter(|n| *n <= 5)
+}
+
+/// Digits 6 to 9 are the red, yellow, green and blue label, the same as in Lightroom.
+pub fn label_event(e: &Event) -> Option<u8> {
+    number_event(e)?.checked_sub(5).filter(|n| *n > 0)
+}
+
+fn number_event(e: &Event) -> Option<u8> {
     match e {
         Event::Key { key, physical_key, pressed: true, repeat: false, modifiers }
             if !modifiers.command && !modifiers.ctrl && !modifiers.alt =>
@@ -460,6 +504,11 @@ pub fn bytes(n: u64) -> String {
 
 /// Local date and time from unix seconds.
 pub fn date(secs: i64) -> String {
+    local_time(secs).map_or_else(String::new, lang::date)
+}
+
+/// Year, month, day, hour and minute in local time.
+pub fn local_time(secs: i64) -> Option<[u32; 5]> {
     #[repr(C)]
     #[derive(Default)]
     struct Tm {
@@ -473,10 +522,10 @@ pub fn date(secs: i64) -> String {
     let mut t = Tm::default();
     // SAFETY: the structure matches `struct tm` in macOS.
     if secs == 0 || unsafe { localtime_r(&secs, &mut t).is_null() } {
-        return String::new();
+        return None;
     }
     let [_, min, hour, day, mon, year, ..] = t.v;
-    lang::date([year + 1900, mon + 1, day, hour, min].map(|x| x as u32))
+    Some([year + 1900, mon + 1, day, hour, min].map(|x| x as u32))
 }
 
 /// Date from EXIF "2024:05:01 12:33:10" the way people write it.

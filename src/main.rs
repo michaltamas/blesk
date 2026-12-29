@@ -4,6 +4,7 @@ mod app;
 mod bench;
 mod browser;
 mod color;
+mod compare;
 mod decode;
 mod disk;
 mod kit;
@@ -11,12 +12,14 @@ mod lang;
 mod loader;
 mod mac;
 mod mask;
+mod model;
 mod rating;
 mod retouch;
 mod saver;
 mod raw;
 mod scan;
 mod shot;
+mod similar;
 mod thumbs;
 mod actions;
 mod edit;
@@ -27,6 +30,8 @@ mod embed;
 mod settings;
 mod editor;
 mod finder;
+mod focus;
+mod import;
 mod tree;
 mod viewer;
 mod xmp;
@@ -59,6 +64,9 @@ struct Args {
     least: Option<u8>,
     exit_test: Option<u32>,
     lang: Option<String>,
+    import: Option<PathBuf>,
+    similar: bool,
+    compare: Option<usize>,
 }
 
 fn args() -> Args {
@@ -67,6 +75,9 @@ fn args() -> Args {
     while let Some(x) = it.next() {
         let mut text = || it.next().and_then(|v| v.into_string().ok());
         match x.to_str() {
+            Some("--similar") => a.similar = true,
+            Some("--compare") => a.compare = text().and_then(|v| v.parse().ok()),
+            Some("--import") => a.import = it.next().map(PathBuf::from),
             Some("--screenshot") => a.screenshot = it.next().map(PathBuf::from),
             Some("--list") => a.list = true,
             Some("--strip") => a.strip = true,
@@ -193,9 +204,15 @@ fn main() -> eframe::Result {
                 app.set_offer(app::Offer::Ask);
             }
             app.tree.focused = a.tree;
+            app.set.similar |= a.similar;
+            app.demo_compare = a.compare;
             app.demo_stars = checking && a.stars;
             app.demo_pick = checking && a.pick;
             app.help = a.shortcuts;
+            if let Some(card) = a.import {
+                app.cards = vec![card];
+                app.start_import(&cc.egui_ctx);
+            }
             if let Some(n) = a.least {
                 app.stars = rating::Stars::AtLeast(n);
             }

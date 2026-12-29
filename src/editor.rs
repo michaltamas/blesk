@@ -10,6 +10,7 @@ use crate::edit::{self, Base, Facts, Look, Shape, Show, WHOLE};
 use crate::kit;
 use crate::mac::Pixels;
 use crate::mask::{Area, Local, Part, Sliders, Stroke as Paint};
+use crate::model;
 use crate::retouch::{self, Spot};
 use crate::scan::Item;
 use crate::settings;
@@ -56,6 +57,7 @@ enum Msg {
     Picked(Option<Swatch>),
     Neutral(Option<[f32; 2]>),
     Painted(Option<Paint>),
+    Object(Option<Paint>, bool),
     /// Source for a repaired place that Lightroom will use.
     Source(Arc<Vec<Paint>>, [f32; 2]),
     Failed,
@@ -70,6 +72,8 @@ struct Job {
     warn: [bool; 2],
     /// The visible part when zoomed in.
     part: Option<[f32; 4]>,
+    /// The better fill is at hand; once it arrives, the photo is computed again.
+    modern: bool,
 }
 
 enum Order {
@@ -78,6 +82,9 @@ enum Order {
     Pick(Look, [f32; 2]),
     Neutral([f32; 2], bool),
     Layer(Look, Swatch),
+    /// The object at a place of the unturned photo.
+    /// `true` when a layer should come of it, otherwise it gets removed.
+    Object([f32; 2], bool),
 }
 
 /// Loaded photo: facts from the file and dimensions.
@@ -152,6 +159,8 @@ pub enum Tool {
     Line,
     Round,
     Remove,
+    /// Click an object, a layer is made of it.
+    Thing,
     /// Picker for choosing a color.
     Pick,
     /// Picker for a place that should be gray.
@@ -189,6 +198,8 @@ pub struct Prefs {
     pub brush: Brush,
     /// Radius for removing.
     pub fix: f32,
+    /// A click removes a whole object instead of painting.
+    pub object: bool,
     pub band: usize,
     pub channel: usize,
     /// Color editor: the picked color instead of the eight basic ones.
@@ -205,6 +216,7 @@ impl Default for Prefs {
             tab: Tab::Light,
             brush: Brush { size: 0.05, hard: 0.3, flow: 0.8 },
             fix: 0.018,
+            object: false,
             band: 0,
             channel: 0,
             picked: false,
@@ -276,6 +288,10 @@ pub struct Editor {
     /// The selected repaired place and the stroke being drawn.
     pub spot: Option<usize>,
     pub wet: Option<Paint>,
+    /// The selected place is being moved elsewhere; `true` leaves the original where it was.
+    pub carry: Option<bool>,
+    /// An object is being searched for.
+    pub seeking: bool,
     /// Display pixels per photo pixel; `None` is the whole photo.
     pub zoom: Option<f32>,
     pub pan: Vec2,
@@ -305,11 +321,13 @@ struct Level {
     first: Base,
     now: Option<Base>,
     healed: Vec<Spot>,
+    /// Was the better fill at hand?
+    modern: bool,
 }
 
 impl Level {
     fn new(first: Base) -> Self {
-        Self { first, now: None, healed: Vec::new() }
+        Self { first, now: None, healed: Vec::new(), modern: false }
     }
 
     fn base(&self) -> &Base {
@@ -319,7 +337,10 @@ impl Level {
     /// Adds repairs; finished ones are not computed again. Returns whether the picture changed.
     fn heal(&mut self, spots: &[Spot], salt: u64, mut found: impl FnMut(&Spot, [f32; 2])) -> bool {
         let known = self.healed.len();
-        let kept = known <= spots.len() && self.healed.iter().zip(spots).all(|(a, b)| Spot::same_fill(a, b));
+        let modern = model::ready();
+        let same = modern == self.modern || !self.healed.iter().any(Spot::modern);
+        self.modern = modern;
+        let kept = same && known <= spots.len() && self.healed.iter().zip(spots).all(|(a, b)| Spot::same_fill(a, b));
         if kept && known == spots.len() {
             return false;
         }
@@ -338,7 +359,7 @@ impl Level {
             {
                 found(s, d);
             }
-            retouch::apply(&mut px, facts.orientation, std::slice::from_ref(s), salt);
+            retouch::apply_on(&mut px, Some(self.first.pixels()), facts.orientation, std::slice::from_ref(s), salt);
         }
         self.now = Some(Base::new(px, facts));
         true
@@ -412,6 +433,11 @@ fn run(i: &Item, target: u32, todo: &Receiver<Order>, send: impl Fn(Msg) -> bool
                 }
                 Order::Pick(l, p) => send(Msg::Picked(Swatch::new(sharp.base().pick(&l, p)))),
                 Order::Neutral(p, raw) => send(Msg::Neutral(sharp.base().neutral(p, raw))),
+                Order::Object(p, layer) => {
+                    let b = sharp.base();
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| retouch::object(b.pixels(), b.facts.orientation, p, if layer { retouch::TIGHT } else { retouch::EDGE })));
+                    send(Msg::Object(made.ok().flatten(), layer))
+                }
                 Order::Layer(l, s) => send(Msg::Painted(sharp.base().color_mask(&l, &s))),
             };
         }
@@ -520,6 +546,8 @@ impl Editor {
             show_color: false,
             spot: None,
             wet: None,
+            carry: None,
+            seeking: false,
             zoom: None,
             pan: Vec2::ZERO,
             past: Vec::new(),
@@ -530,7 +558,7 @@ impl Editor {
 
     /// Is a finished sharp picture on screen?
     pub fn done(&self) -> bool {
-        self.failed || (self.after.is_some() && self.waits.is_none())
+        self.failed || (self.after.is_some() && self.waits.is_none() && !self.seeking)
     }
 
     pub fn is_raw(&self) -> bool {
@@ -554,7 +582,7 @@ impl Editor {
     /// Chooses a tool and opens the part of the panel that belongs to it.
     pub fn take(&mut self, t: Tool) {
         let was = std::mem::replace(&mut self.tool, t);
-        (self.hold, self.wet, self.grip) = (None, None, None);
+        (self.hold, self.wet, self.grip, self.carry) = (None, None, None, None);
         match t {
             Tool::Crop => {
                 self.compare = false;
@@ -578,6 +606,12 @@ impl Editor {
                 if matches!(t, Tool::Line | Tool::Round) && !self.aim(t) {
                     // The selected layer has no such shape, a drag creates a new one.
                     self.chosen = None;
+                }
+            }
+            Tool::Thing => {
+                (self.compare, self.chosen) = (false, None);
+                if matches!(self.prefs.tab, Tab::Shape | Tab::Fix) {
+                    self.prefs.tab = Tab::Light;
                 }
             }
             Tool::Pick | Tool::White => {
@@ -708,7 +742,28 @@ impl Editor {
         if i < self.look.spots.len() {
             Arc::make_mut(&mut self.look.spots).remove(i);
         }
-        self.spot = None;
+        (self.spot, self.carry) = (None, None);
+    }
+
+    /// Finds the object under a place and removes it, or makes a layer of it.
+    pub fn seek(&mut self, p: [f32; 2], layer: bool) {
+        self.seeking = self.jobs.send(Order::Object(p, layer)).is_ok();
+    }
+
+    /// The better fill has just been downloaded: the repairs made here so far use it too.
+    pub fn modernize(&mut self) {
+        let chosen = self.spot;
+        for (i, s) in Arc::make_mut(&mut self.look.spots).iter_mut().enumerate() {
+            if s.kind == retouch::Kind::Smart && !s.foreign && (s.origin.is_none() || chosen == Some(i)) && !s.modern() {
+                s.variant = retouch::MODEL;
+            }
+        }
+    }
+
+    /// Moves the thing under the selected place by `d`.
+    pub fn relocate(&mut self, d: [f32; 2], keep: bool) {
+        let Some(i) = self.spot.filter(|i| *i < self.look.spots.len()) else { return };
+        self.spot = Some(retouch::relocate(Arc::make_mut(&mut self.look.spots), i, d, keep));
     }
 
     /// Returns everything to the unedited state; this can be undone.
@@ -748,7 +803,7 @@ impl Editor {
         self.wish = self.look.shape;
         self.chosen = self.chosen.filter(|i| *i < self.look.locals.len());
         self.spot = self.spot.filter(|i| *i < self.look.spots.len());
-        (self.part_of, self.hold, self.wet, self.seen) = (0, None, None, None);
+        (self.part_of, self.hold, self.wet, self.seen, self.carry) = (0, None, None, None, None);
         self.reveal();
     }
 
@@ -786,7 +841,7 @@ impl Editor {
         let color = self.look.colors.get(self.swatch).filter(|_| self.show_color && self.prefs.tab == Tab::Color && self.prefs.picked);
         let layer = self.layer().filter(|_| self.tool != Tool::Crop && self.show_mask);
         let show = color.map(|s| Show::Color(*s)).or(layer.map(|l| Show::Mask(l.clone())));
-        Job { look, warn: self.prefs.warn, compare: self.compare, show: show.filter(|_| !self.compare), part: self.part.filter(|_| self.big.1) }
+        Job { look, warn: self.prefs.warn, compare: self.compare, show: show.filter(|_| !self.compare), part: self.part.filter(|_| self.big.1), modern: model::ready() }
     }
 
     /// The shape the photo is currently shown with.
@@ -861,6 +916,18 @@ impl Editor {
                     self.prefs.tab = Tab::Light;
                 }
                 Msg::Painted(None) => self.news = Some(tr("There is too little of this color in the photo").into()),
+                Msg::Object(found, layer) => {
+                    self.seeking = false;
+                    match found {
+                        Some(s) if layer => self.add_layer(Area::Brush(Arc::new(vec![s])), tr("Object")),
+                        Some(s) => {
+                            let all = Arc::make_mut(&mut self.look.spots);
+                            all.push(Spot::best(s));
+                            self.spot = Some(all.len() - 1);
+                        }
+                        None => self.news = Some(tr("No object was recognized here, paint over it with the brush").into()),
+                    }
+                }
                 Msg::Source(strokes, d) => {
                     // It is not a change that undo should return.
                     for l in [&mut self.look, &mut self.settled] {
@@ -986,7 +1053,10 @@ impl Editor {
                 }
             }
             if hit(Key::Escape) || (hit(Key::Enter) && self.tool == Tool::Crop) {
-                if self.tool == Tool::Crop { tool = Some(Tool::Hand) } else { out = Some(Press::Done) }
+                if self.carry.take().is_some() {
+                } else if self.tool == Tool::Crop {
+                    tool = Some(Tool::Hand)
+                } else { out = Some(Press::Done) }
             }
             if hit(Key::E) {
                 out = Some(Press::Done);
@@ -1227,6 +1297,15 @@ pub fn demo(e: &mut Editor, scene: &str) {
             let spot = |dabs| Spot::new(Paint { value: 1.0, flow: 1.0, dabs });
             let pole = (0..12).map(|i| [0.281, 0.365 + i as f32 * 0.007, 0.006, 1.0]).collect();
             e.look.spots = Arc::new(vec![spot(vec![[0.826, 0.56, 0.047, 1.0]]), spot(pole)]);
+        }
+        "object" => {
+            e.take(Tool::Remove);
+            e.prefs.object = true;
+            e.seek([0.5, 0.6], false);
+        }
+        "thing" => {
+            e.take(Tool::Thing);
+            e.seek([0.5, 0.6], true);
         }
         "crop" => e.take(Tool::Crop),
         "zoom" => e.zoom = Some(1.0),

@@ -10,6 +10,9 @@ cargo run --quiet --example icon
 iconutil -c icns target/Blesk.iconset -o target/Blesk.icns
 APP=target/Blesk-app
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+rm -rf "$APP/Contents/Resources/licenses"
+cp -R package/licenses "$APP/Contents/Resources/"
+cp LICENSE "$APP/Contents/Resources/licenses/Blesk.txt"
 cp package/Info.plist "$APP/Contents/Info.plist"
 cp -R package/languages/*.lproj "$APP/Contents/Resources/"
 cp target/Blesk.icns "$APP/Contents/Resources/Blesk.icns"

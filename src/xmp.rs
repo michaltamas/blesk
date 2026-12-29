@@ -78,12 +78,15 @@ impl Node {
         let mut out = String::new();
         for k in &self.kids {
             match k {
-                Kid::Raw(t) if !t.starts_with("<!--") => out += t,
-                Kid::Raw(_) => {}
+                Kid::Raw(t) if t.starts_with("<!--") => {}
+                Kid::Raw(t) => match t.strip_prefix(CDATA) {
+                    Some(t) => out += t.trim_end_matches("]]>"),
+                    None => out += &unescape(t),
+                },
                 Kid::Node(_) => return None,
             }
         }
-        Some(unescape(out.trim()))
+        Some(out.trim().to_owned())
     }
 
     fn write(&self, out: &mut String) {
@@ -116,6 +119,9 @@ pub struct Doc {
     /// Prefix and the namespace it stands for.
     spaces: Vec<(String, String)>,
 }
+
+/// Text in which special characters are written as they are.
+const CDATA: &str = "<![CDATA[";
 
 fn unescape(s: &str) -> String {
     if !s.contains('&') {
@@ -231,6 +237,8 @@ impl<'a> Parser<'a> {
                 self.until("-->")?
             } else if r.starts_with("<?") {
                 self.until("?>")?
+            } else if r.starts_with(CDATA) {
+                self.until("]]>")?
             } else if r.starts_with("<!") {
                 return None;
             } else if r.starts_with('<') {
@@ -578,6 +586,28 @@ mod tests {
         let mut d = d;
         d.remove(CRS, "ToneCurvePV2012");
         assert!(!d.has(CRS, "ToneCurvePV2012") && d.list(CRS, "ToneCurvePV2012").is_none());
+    }
+
+    #[test]
+    fn several_descriptions_and_odd_texts() {
+        let t = format!(
+            "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='{RDF}'>\
+             <rdf:Description rdf:about='uuid:1' xmlns:tiff='{TIFF}' tiff:Model='E-M1'/>\
+             <rdf:Description rdf:about='uuid:1' xmlns:xmp='{XAP}' xmp:Rating='2' xmp:Label='Café 📷 &#x1F305; &#169; &amp;'>\
+             <xmp:Nickname><![CDATA[a <b>raw</b> note]]></xmp:Nickname></rdf:Description></rdf:RDF></x:xmpmeta>"
+        );
+        let mut d = Doc::parse(&t).unwrap();
+        d.set(XAP, "Rating", "4");
+        d.set(TIFF, "Orientation", "6");
+        let text = d.text();
+        let d = Doc::parse(&text).unwrap();
+        for (ns, k, v) in [
+            (TIFF, "Model", "E-M1"), (XAP, "Rating", "4"), (TIFF, "Orientation", "6"),
+            (XAP, "Label", "Café 📷 🌅 © &"), (XAP, "Nickname", "a <b>raw</b> note"),
+        ] {
+            assert_eq!(d.get(ns, k).as_deref(), Some(v), "{k}");
+        }
+        assert!(text.contains("uuid:1") && text.matches("Rating").count() == 1);
     }
 
     #[test]
