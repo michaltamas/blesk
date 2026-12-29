@@ -3,6 +3,7 @@
 //! JPEG directly at the reduced scale, which is much faster than reading the whole image.
 
 use eframe::egui::Color32;
+use objc2::runtime::AnyObject;
 use std::ffi::c_void;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -64,6 +65,7 @@ unsafe extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayCopyColorSpace(display: u32) -> Ref;
     static kCGColorSpaceDisplayP3: Ref;
+    static kCGColorSpaceSRGB: Ref;
     fn CGColorSpaceCreateWithName(name: Ref) -> Ref;
     fn CGBitmapContextCreateImage(ctx: Ref) -> Ref;
     fn CGColorSpaceCreateDeviceRGB() -> Ref;
@@ -104,6 +106,10 @@ unsafe extern "C" {
     static kCGImagePropertyTIFFModel: Ref;
     static kCGImagePropertyTIFFOrientation: Ref;
     static kCGImagePropertyGPSDictionary: Ref;
+    static kCGImagePropertyGPSLatitude: Ref;
+    static kCGImagePropertyGPSLatitudeRef: Ref;
+    static kCGImagePropertyGPSLongitude: Ref;
+    static kCGImagePropertyGPSLongitudeRef: Ref;
     static kCGImagePropertyExifPixelXDimension: Ref;
     static kCGImagePropertyExifPixelYDimension: Ref;
     static kCGImageDestinationLossyCompressionQuality: Ref;
@@ -311,6 +317,16 @@ impl<'a> Source<'a> {
                     out.iso = as_number(CFArrayGetValueAtIndex(iso, 0));
                 }
             }
+            let gps = CFDictionaryGetValue(p.0, kCGImagePropertyGPSDictionary);
+            if !gps.is_null() {
+                let at = |v: Ref, side: Ref, minus: &str| {
+                    let v = number(gps, v)?;
+                    Some(if string(gps, side).as_deref() == Some(minus) { -v } else { v } as f32)
+                };
+                let lat = at(kCGImagePropertyGPSLatitude, kCGImagePropertyGPSLatitudeRef, "S");
+                let lon = at(kCGImagePropertyGPSLongitude, kCGImagePropertyGPSLongitudeRef, "W");
+                out.place = lat.zip(lon).map(|(a, b)| [a, b]).filter(|p| *p != [0.0; 2]);
+            }
             let tiff = CFDictionaryGetValue(p.0, kCGImagePropertyTIFFDictionary);
             if !tiff.is_null() {
                 out.camera = string(tiff, kCGImagePropertyTIFFModel);
@@ -331,6 +347,10 @@ pub struct Info {
     pub exposure: Option<f64>,
     pub iso: Option<f64>,
     pub focal: Option<f64>,
+    /// Latitude and longitude in degrees.
+    pub place: Option<[f32; 2]>,
+    /// Length of a video.
+    pub seconds: Option<f64>,
 }
 
 unsafe fn as_number(v: Ref) -> Option<f64> {
@@ -367,6 +387,13 @@ unsafe fn string(d: Ref, key: Ref) -> Option<String> {
 pub struct Picture<'a> {
     img: Owned,
     _life: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl Picture<'static> {
+    /// Takes over an image from another part of the system.
+    pub fn owned(img: *const c_void) -> Option<Self> {
+        Some(Picture { img: Owned::new(img)?, _life: std::marker::PhantomData })
+    }
 }
 
 impl Picture<'_> {
@@ -461,19 +488,134 @@ impl Picture<'_> {
     }
 }
 
+/// How a finished copy is written.
+#[derive(Clone, Copy)]
+pub struct Way {
+    /// Type of the file as macOS names it.
+    pub kind: &'static str,
+    pub quality: f64,
+    /// Colors for programs that do not know Display P3.
+    pub srgb: bool,
+    /// Shooting data from the original photo and also the place where it was taken.
+    pub data: bool,
+    pub place: bool,
+}
+
+#[link(name = "Accelerate", kind = "framework")]
+unsafe extern "C" {
+    fn vImageScale_ARGB8888(src: *const Buffer, dst: *const Buffer, tmp: *mut c_void, flags: u32) -> isize;
+}
+
+#[repr(C)]
+struct Buffer {
+    data: *mut c_void,
+    h: usize,
+    w: usize,
+    row: usize,
+}
+
+/// Careful reduction to `size`; nothing gets jagged.
+pub fn resized(p: &Pixels, [w, h]: [usize; 2]) -> Option<Pixels> {
+    let mut px = vec![Color32::TRANSPARENT; w.checked_mul(h)?];
+    let [pw, ph] = p.size;
+    if w == 0 || h == 0 || p.px.len() != pw * ph {
+        return None;
+    }
+    let from = Buffer { data: p.px.as_ptr().cast_mut().cast(), h: ph, w: pw, row: pw * 4 };
+    let to = Buffer { data: px.as_mut_ptr().cast(), h, w, row: w * 4 };
+    // SAFETY: both buffers have exactly the stated dimensions; the source is only read. 32 = high quality.
+    let bad = unsafe { vImageScale_ARGB8888(&from, &to, std::ptr::null_mut(), 32) };
+    (bad == 0).then_some(Pixels { size: [w, h], px })
+}
+
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C" {
+    static kCTFontAttributeName: Ref;
+    static kCTForegroundColorAttributeName: Ref;
+    fn CTFontCreateWithName(name: Ref, size: f64, matrix: Ref) -> Ref;
+    fn CTLineCreateWithAttributedString(s: Ref) -> Ref;
+    fn CTLineGetTypographicBounds(line: Ref, up: *mut f64, down: *mut f64, gap: *mut f64) -> f64;
+    fn CTLineDraw(line: Ref, ctx: Ref);
+}
+
+unsafe extern "C" {
+    fn CFAttributedStringCreate(alloc: Ref, s: Ref, attrs: Ref) -> Ref;
+    fn CGColorCreateSRGB(r: f64, g: f64, b: f64, a: f64) -> Ref;
+    fn CGContextSetTextPosition(ctx: Ref, x: f64, y: f64);
+    fn CGContextSetShadowWithColor(ctx: Ref, offset: CGSize, blur: f64, color: Ref);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    w: f64,
+    h: f64,
+}
+
+/// Writes a line of text into the picture. `at` is the place from the left and from the bottom (0 to 1), `size`
+/// the height of letters as a part of the longer side.
+pub fn write_text(p: &mut Pixels, text: &str, at: [f32; 2], size: f32, strength: f32) -> bool {
+    let [w, h] = p.size;
+    let long = w.max(h) as f64;
+    let (height, strength) = (size as f64 * long, strength as f64);
+    let mut draw = || unsafe {
+        let space = Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3))?;
+        let ctx = Owned::new(CGBitmapContextCreate(p.px.as_mut_ptr().cast(), w, h, 8, w * 4, space.0, 5))?;
+        let name = cf_string("HelveticaNeue-Medium")?;
+        let white = Owned::new(CGColorCreateSRGB(1.0, 1.0, 1.0, strength))?;
+        let black = Owned::new(CGColorCreateSRGB(0.0, 0.0, 0.0, strength * 0.6))?;
+        let words = cf_string(text)?;
+        let line = |height: f64| {
+            let font = Owned::new(CTFontCreateWithName(name.0, height, null()))?;
+            let look = dict(&[(kCTFontAttributeName, font.0), (kCTForegroundColorAttributeName, white.0)])?;
+            let text = Owned::new(CFAttributedStringCreate(null(), words.0, look.0))?;
+            let line = Owned::new(CTLineCreateWithAttributedString(text.0))?;
+            let (mut up, mut down, mut gap) = (0.0, 0.0, 0.0);
+            let wide = CTLineGetTypographicBounds(line.0, &mut up, &mut down, &mut gap);
+            Some((line, wide, up, down))
+        };
+        let edge = long * 0.018;
+        let room = (w as f64 - 2.0 * edge).max(1.0);
+        let mut made = line(height)?;
+        if made.1 > room {
+            // A long text gets smaller so that it is whole.
+            made = line(height * room / made.1)?;
+        }
+        let (line, wide, up, down) = made;
+        let x = edge + (room - wide).max(0.0) * at[0] as f64;
+        let y = edge + down + (h as f64 - 2.0 * edge - up - down).max(0.0) * at[1] as f64;
+        CGContextSetShadowWithColor(ctx.0, CGSize { w: 0.0, h: -height * 0.03 }, height * 0.18, black.0);
+        CGContextSetTextPosition(ctx.0, x, y);
+        CTLineDraw(line.0, ctx.0);
+        Some(())
+    };
+    draw().is_some()
+}
+
 /// Saves pixels (Display P3) as a JPEG with the shooting data from the original photo.
+#[cfg(test)]
 pub fn save_edited(px: &Pixels, source: &Path, to: &Path) -> bool {
+    save_as(px, source, to, &Way { kind: "public.jpeg", quality: 0.93, srgb: false, data: true, place: true })
+}
+
+pub fn save_as(px: &Pixels, source: &Path, to: &Path, way: &Way) -> bool {
     let make = || unsafe {
         let [w, h] = px.size;
         let space = Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3))?;
         // 5 = the fourth byte is skipped. The memory is only read, the image makes its own copy.
         let data = px.px.as_ptr().cast_mut().cast();
         let ctx = Owned::new(CGBitmapContextCreate(data, w, h, 8, w * 4, space.0, 5))?;
-        let img = Owned::new(CGBitmapContextCreateImage(ctx.0))?;
-        let kind = cf_string("public.jpeg")?;
+        let mut img = Owned::new(CGBitmapContextCreateImage(ctx.0))?;
+        if way.srgb {
+            let space = Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceSRGB))?;
+            let ctx = Owned::new(CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, w * 4, space.0, 5))?;
+            CGContextDrawImage(ctx.0, CGRect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, img.0);
+            img = Owned::new(CGBitmapContextCreateImage(ctx.0))?;
+        }
+        let kind = cf_string(way.kind)?;
         let u = url(to)?;
         let dst = Owned::new(CGImageDestinationCreateWithURL(u.0, kind.0, 1, null()))?;
-        let quality = 0.93f64;
+        let quality = way.quality;
         let q = Owned::new(CFNumberCreate(null(), FLOAT64, (&raw const quality).cast()))?;
         let one = 1i32;
         let one = Owned::new(CFNumberCreate(null(), INT32, (&raw const one).cast()))?;
@@ -482,6 +624,7 @@ pub fn save_edited(px: &Pixels, source: &Path, to: &Path) -> bool {
             (kCGImagePropertyOrientation, one.0),
         ];
         let old = Source::from_path(source)
+            .filter(|_| way.data)
             .and_then(|s| Owned::new(CGImageSourceCopyPropertiesAtIndex(s.src.0, 0, null())));
         let mut kept = Vec::new();
         if let Some(old) = &old {
@@ -491,6 +634,9 @@ pub fn save_edited(px: &Pixels, source: &Path, to: &Path) -> bool {
                 (kCGImagePropertyTIFFDictionary, &[kCGImagePropertyTIFFOrientation][..]),
                 (kCGImagePropertyGPSDictionary, &[][..]),
             ] {
+                if part == kCGImagePropertyGPSDictionary && !way.place {
+                    continue;
+                }
                 let d = CFDictionaryGetValue(old.0, part);
                 if d.is_null() {
                     continue;
@@ -534,6 +680,23 @@ pub enum Raw<'a> {
 /// Several times less memory and about half the time compared with `Source::thumbnail`, the image is
 /// the same. `None` means the system cannot do it this way and `Source` has to be used.
 pub fn develop(raw: Raw, max_px: u32) -> Option<Pixels> {
+    develop_as(raw, max_px, false, display_space())
+}
+
+/// The way of developing since macOS 27: learned models do the demosaicing and the noise. More real detail and
+/// no color blotches, but about five times slower, so it is only for zoomed editing and finished copies.
+const LEARNED: &str = "9";
+
+/// Slow and fine developing; `None` when this macOS or this camera does not have it.
+pub fn develop_finely(raw: Raw, max_px: u32, p3: bool) -> Option<Pixels> {
+    if !p3 {
+        return develop_as(raw, max_px, true, display_space());
+    }
+    let space = unsafe { Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3)) }?;
+    develop_as(raw, max_px, true, space.0)
+}
+
+fn develop_as(raw: Raw, max_px: u32, finely: bool, space: Ref) -> Option<Pixels> {
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::{class, msg_send};
     struct Context(*mut AnyObject);
@@ -560,6 +723,16 @@ pub fn develop(raw: Raw, max_px: u32) -> Option<Pixels> {
         };
         if f.is_null() {
             return None;
+        }
+        if finely {
+            let v = cf_string(LEARNED)?;
+            let v = v.0.cast::<AnyObject>();
+            let all: *mut AnyObject = msg_send![f, supportedDecoderVersions];
+            let has: bool = !all.is_null() && msg_send![all, containsObject: v];
+            if !has {
+                return None;
+            }
+            let _: () = msg_send![f, setDecoderVersion: v];
         }
         let whole: *mut AnyObject = msg_send![f, outputImage];
         if whole.is_null() {
@@ -609,11 +782,39 @@ pub fn develop(raw: Raw, max_px: u32) -> Option<Pixels> {
             rowBytes: (size[0] * 4) as isize,
             bounds: CGRect { x, y, w, h },
             format: kCIFormatRGBA8,
-            colorSpace: display_space().cast_mut()
+            colorSpace: space.cast_mut()
         ];
         // When rendering fails the system only logs it and leaves the memory as it was.
-        px.iter().step_by(px.len() / 64 + 1).any(|c| c.a() > 0).then_some(Pixels { size, px })
+        if !px.iter().step_by(px.len() / 64 + 1).any(|c| c.a() > 0) {
+            return None;
+        }
+        whole_edges(size, &mut px);
+        Some(Pixels { size, px })
     })
+}
+
+/// At a reduced size the system sometimes blends the outermost row with black. Such a row, dark all along
+/// against its neighbor, is replaced by the neighbor.
+fn whole_edges([w, h]: [usize; 2], px: &mut [Color32]) {
+    if w < 3 || h < 3 {
+        return;
+    }
+    for (n, at, step, inside) in [(w, 0, 1, w as isize), (w, (h - 1) * w, 1, -(w as isize)), (h, 0, w, 1), (h, w - 1, w, -1)] {
+        let next = |i: usize| i.wrapping_add_signed(inside);
+        let sum = |c: Color32| c.r() as u32 + c.g() as u32 + c.b() as u32;
+        let (mut dark, mut all) = (0, 0);
+        for i in (0..n).map(|k| at + k * step) {
+            let (a, b) = (sum(px[i]), sum(px[next(i)]));
+            // In black places there is nothing to compare.
+            if b > 24 {
+                all += 1;
+                dark += u32::from(a * 100 < b * 96);
+            }
+        }
+        if all * 4 > n as u32 && dark * 20 > all * 19 {
+            (0..n).map(|k| at + k * step).for_each(|i| px[i] = px[next(i)]);
+        }
+    }
 }
 
 /// Light temperature and tint the camera shot the RAW with. The start of the file is enough.
@@ -797,9 +998,9 @@ unsafe fn plane(b: *const CvBuffer) -> Option<([usize; 2], Vec<f32>)> {
     }
 }
 
-/// The object at a place given in fractions of the picture, found by the system (macOS 14 and newer).
-pub fn object_at(px: &Pixels, at: [f32; 2]) -> Option<Object> {
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
+/// Asks the system what is in the picture. `take` gets the results and the handler they came from.
+fn seen<T>(px: &Pixels, what: &std::ffi::CStr, take: impl FnOnce(*mut AnyObject, *mut AnyObject) -> Option<T>) -> Option<T> {
+    use objc2::runtime::{AnyClass, Bool};
     use objc2::{class, msg_send};
     static LOADED: OnceLock<bool> = OnceLock::new();
     // Loaded only now, starting the app must not wait for it.
@@ -807,7 +1008,7 @@ pub fn object_at(px: &Pixels, at: [f32; 2]) -> Option<Object> {
         // SAFETY: a system library, the text ends with zero.
         !unsafe { libc::dlopen(c"/System/Library/Frameworks/Vision.framework/Vision".as_ptr(), libc::RTLD_LAZY) }.is_null()
     });
-    let kind = AnyClass::get(c"VNGenerateForegroundInstanceMaskRequest").filter(|_| loaded)?;
+    let kind = AnyClass::get(what).filter(|_| loaded)?;
     let handler = AnyClass::get(c"VNImageRequestHandler")?;
     // SAFETY: objects live until the end of the pool or in `Owned`; the results are copied out before that.
     objc2::rc::autoreleasepool(|_| unsafe {
@@ -821,30 +1022,68 @@ pub fn object_at(px: &Pixels, at: [f32; 2]) -> Option<Object> {
         let made = Owned::new(made.cast_const().cast())?;
         let handler = made.0.cast_mut().cast::<AnyObject>();
         let ask: *mut AnyObject = msg_send![kind, new];
-        let ask_owned = Owned::new(ask.cast_const().cast())?;
-        let list: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: ask];
+        let ask = Owned::new(ask.cast_const().cast())?;
+        let list: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: ask.0.cast::<AnyObject>()];
         let no_error: *mut *mut AnyObject = std::ptr::null_mut();
         let ok: Bool = msg_send![handler, performRequests: list, error: no_error];
         if !ok.as_bool() {
             return None;
         }
-        let results: *mut AnyObject = msg_send![ask_owned.0.cast::<AnyObject>(), results];
-        if results.is_null() {
-            return None;
+        let results: *mut AnyObject = msg_send![ask.0.cast::<AnyObject>(), results];
+        if results.is_null() { None } else { take(results, handler) }
+    })
+}
+
+/// How sure the system is that there is a sky in the picture. `None` when it can't tell.
+pub fn sees_sky(px: &Pixels) -> Option<f32> {
+    use objc2::msg_send;
+    seen(px, c"VNClassifyImageRequest", |results, _| {
+        let mut best = None;
+        // SAFETY: an array of classifications, each with a name and a confidence.
+        unsafe {
+            let n: usize = msg_send![results, count];
+            for i in 0..n {
+                let one: *mut AnyObject = msg_send![results, objectAtIndex: i];
+                let name: *mut AnyObject = msg_send![one, identifier];
+                let text: *const std::ffi::c_char = msg_send![name, UTF8String];
+                if text.is_null() {
+                    continue;
+                }
+                if matches!(std::ffi::CStr::from_ptr(text).to_bytes(), b"sky" | b"blue_sky" | b"night_sky" | b"cloudy" | b"sunset_sunrise") {
+                    let c: f32 = msg_send![one, confidence];
+                    best = Some(c.max(best.unwrap_or(0.0)));
+                }
+            }
         }
+        best
+    })
+}
+
+/// The object at a place given in fractions of the picture, found by the system (macOS 14 and newer).
+/// Without a place it is everything that stands out from the background.
+pub fn object_at(px: &Pixels, at: Option<[f32; 2]>) -> Option<Object> {
+    use objc2::{class, msg_send};
+    // SAFETY: the results live until the end of the call, the mask in `Owned`.
+    seen(px, c"VNGenerateForegroundInstanceMaskRequest", |results, handler| unsafe {
         let first: *mut AnyObject = msg_send![results, firstObject];
         if first.is_null() {
             return None;
         }
-        let all: *const CvBuffer = msg_send![first, instanceMask];
-        let ([mw, mh], labels) = plane(all)?;
-        let (cx, cy) = (at[0] * mw as f32, at[1] * mh as f32);
-        // A click just beside a thin thing means that thing too.
-        let far = mw.max(mh) as f32 * 0.015;
-        let near = |i: usize| ((i % mw) as f32 + 0.5 - cx).hypot((i / mw) as f32 + 0.5 - cy);
-        let hit = (0..labels.len()).filter(|i| labels[*i] > 0.0 && near(*i) <= far.max(1.0));
-        let label = labels[hit.min_by(|a, b| near(*a).total_cmp(&near(*b)))?] as usize;
-        let set: *mut AnyObject = msg_send![class!(NSIndexSet), indexSetWithIndex: label];
+        let set: *mut AnyObject = match at {
+            None => msg_send![first, allInstances],
+            Some(at) => {
+                let all: *const CvBuffer = msg_send![first, instanceMask];
+                let ([mw, mh], labels) = plane(all)?;
+                let (cx, cy) = (at[0] * mw as f32, at[1] * mh as f32);
+                // A click just beside a thin thing means that thing too.
+                let far = mw.max(mh) as f32 * 0.015;
+                let near = |i: usize| ((i % mw) as f32 + 0.5 - cx).hypot((i / mw) as f32 + 0.5 - cy);
+                let hit = (0..labels.len()).filter(|i| labels[*i] > 0.0 && near(*i) <= far.max(1.0));
+                let label = labels[hit.min_by(|a, b| near(*a).total_cmp(&near(*b)))?] as usize;
+                msg_send![class!(NSIndexSet), indexSetWithIndex: label]
+            }
+        };
+        let no_error: *mut *mut AnyObject = std::ptr::null_mut();
         let mask: *const CvBuffer =
             msg_send![first, generateScaledMaskForImageForInstances: set, fromRequestHandler: handler, error: no_error];
         let mask = Owned::new(mask.cast())?;
@@ -1154,6 +1393,18 @@ mod tests {
 
     fn grays(p: &Pixels) -> Vec<u8> {
         p.px.iter().map(|c| c.r()).collect()
+    }
+
+    #[test]
+    fn half_black_edge_goes_away() {
+        let mut px = vec![Color32::from_gray(100); 48];
+        px[..8].fill(Color32::from_gray(30));
+        whole_edges([8, 6], &mut px);
+        assert!(px.iter().all(|c| c.r() == 100));
+        // A dark thing at the edge that is only a part of the row stays.
+        px[..4].fill(Color32::from_gray(30));
+        whole_edges([8, 6], &mut px);
+        assert!(px[0].r() == 30 && px[7].r() == 100);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use crate::lang::{mark, tr, trf};
 use crate::color::{self, Swatch};
 use crate::decode::{Decoded, Kind};
+use crate::detail::{self, Fine};
 use crate::disk::{self, Reader};
 use crate::edit::{Base, Extra, Facts, Look, WHOLE};
 use crate::embed;
@@ -11,7 +12,7 @@ use crate::mask::{Area, Local, Part, Sliders, Stroke};
 use crate::rating;
 use crate::retouch::{self, Spot};
 use crate::scan::{self, Item, Side, hash};
-use crate::xmp::{CRS, Doc, Node, PHOTOSHOP, TIFF, XAP};
+use crate::xmp::{BLESK, CRS, DC, Doc, Node, PHOTOSHOP, TIFF, XAP};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +27,18 @@ pub struct Settings {
     pub label: Option<u8>,
     /// What Lightroom did in the photo and Blesk cannot show.
     pub hidden: Vec<&'static str>,
+    /// Other looks of the photo a person put aside.
+    pub versions: Arc<Vec<Version>>,
+    /// Keywords and the description, as any program knows them.
+    pub words: Arc<Vec<String>>,
+    pub caption: String,
+}
+
+/// A look kept under a name, written in the photo's own settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    pub name: String,
+    pub look: Look,
 }
 
 // ---------------------------------------------------------------- XMP → sliders
@@ -70,7 +83,9 @@ pub fn read(d: &Doc, raw: bool) -> Settings {
     let num = |n: &str| get(n).and_then(|s| number(&s)).unwrap_or(0.0);
     let stars = d.get(XAP, "Rating").and_then(|s| number(&s)).map(|n| n.clamp(0.0, 5.0) as u8);
     let label = Some(d.get(XAP, "Label").map_or(0, |s| rating::label_from(&s)));
-    let mut out = Settings { stars, label, ..Settings::default() };
+    let mut out = Settings { stars, label, versions: Arc::new(versions(d, raw)), ..Settings::default() };
+    out.words = Arc::new(d.list(DC, "subject").unwrap_or_default().into_iter().filter(|w| !w.is_empty()).collect());
+    out.caption = d.list(DC, "description").and_then(|l| l.into_iter().next()).or_else(|| d.get(DC, "description")).unwrap_or_default();
     let turn = d.get(TIFF, "Orientation").and_then(|s| number(&s)).map_or(0, |n| n as u16);
     out.look.shape.orientation = if turn <= 8 { turn } else { 0 };
     // An exported photo already has the edits in it, they must not be applied a second time.
@@ -112,6 +127,7 @@ pub fn read(d: &Doc, raw: bool) -> Settings {
             s.angle = num("CropAngle").clamp(-45.0, 45.0);
         }
     }
+    l.fine = fine(d, raw);
     let x = extra(d);
     l.extra = (x != Extra::default()).then(|| Arc::new(x));
     l.locals = Arc::new(locals(d));
@@ -127,13 +143,75 @@ pub fn read(d: &Doc, raw: bool) -> Settings {
         (on("PerspectiveUpright"), mark("automatic perspective")),
         (d.node(CRS, "LensBlur").is_some_and(|n| yes(d.full(CRS, "Active").and_then(|a| n.prop(&a)))), mark("background blur")),
         (on("HDREditMode"), "HDR"),
-        (on("GrainAmount"), mark("grain")),
     ] {
         if is {
             h.push(what);
         }
     }
     out
+}
+
+/// A look as a text of its own, in the same form as next to a RAW.
+pub fn pack(l: &Look, raw: bool) -> Doc {
+    let mut d = Doc::blank();
+    write(&mut d, &Look::default(), l, raw, &Facts::default());
+    if l.shape.orientation == 0 {
+        d.remove(TIFF, "Orientation");
+    }
+    d
+}
+
+pub fn unpack(text: &str, raw: bool) -> Option<Look> {
+    Some(read(&Doc::parse(text)?, raw).look)
+}
+
+/// Each version is a line with the name and then its settings.
+fn versions(d: &Doc, raw: bool) -> Vec<Version> {
+    let all = d.list(BLESK, "Versions").unwrap_or_default();
+    let one = |t: &String| {
+        let (name, text) = t.split_once('\n')?;
+        Some(Version { name: name.to_owned(), look: unpack(text, raw)? })
+    };
+    all.iter().filter_map(one).collect()
+}
+
+/// Lightroom starts a RAW with some sharpening and color noise reduction. macOS does its share when developing,
+/// so only what is above that start counts.
+fn start(raw: bool) -> [f32; 2] {
+    if raw { [40.0, 25.0] } else { [0.0; 2] }
+}
+
+fn fine(d: &Doc, raw: bool) -> Fine {
+    let or = |n: &str, v: f32| d.get(CRS, n).and_then(|s| number(&s)).unwrap_or(v);
+    let [sharp, color] = start(raw);
+    let above = |v: f32, from: f32, to: f32| ((v - from) / (to - from)).clamp(0.0, 1.0);
+    Fine {
+        sharp: above(or("Sharpness", sharp), sharp, 150.0),
+        radius: or("SharpenRadius", 1.0).clamp(0.5, 3.0),
+        edges: above(or("SharpenEdgeMasking", 0.0), 0.0, 100.0),
+        noise: above(or("LuminanceSmoothing", 0.0), 0.0, 100.0),
+        color: above(or("ColorNoiseReduction", color), color, 100.0),
+        grain: above(or("GrainAmount", 0.0), 0.0, 100.0),
+        size: above(or("GrainSize", 25.0), 0.0, 100.0),
+    }
+}
+
+fn write_fine(d: &mut Doc, old: &Fine, new: &Fine, raw: bool) {
+    let [sharp, color] = start(raw);
+    let mut put = |changed: bool, n: &str, v: f32| {
+        if changed {
+            d.set(CRS, n, &format!("{}", v.round() as i32));
+        }
+    };
+    put(old.sharp != new.sharp, "Sharpness", sharp + new.sharp * (150.0 - sharp));
+    put(old.edges != new.edges, "SharpenEdgeMasking", new.edges * 100.0);
+    put(old.noise != new.noise, "LuminanceSmoothing", new.noise * 100.0);
+    put(old.color != new.color, "ColorNoiseReduction", color + new.color * (100.0 - color));
+    put(old.grain != new.grain, "GrainAmount", new.grain * 100.0);
+    put(old.size != new.size || (old.grain == 0.0 && new.grain > 0.0), "GrainSize", new.size * 100.0);
+    if old.radius != new.radius || (old.sharp == 0.0 && new.sharp > 0.0) {
+        d.set(CRS, "SharpenRadius", &format!("{:+.1}", new.radius));
+    }
 }
 
 fn extra(d: &Doc) -> Extra {
@@ -467,7 +545,7 @@ fn stamp() -> String {
     )
 }
 
-fn new_id() -> String {
+pub fn new_id() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -558,6 +636,7 @@ fn write(d: &mut Doc, old: &Look, new: &Look, raw: bool, facts: &Facts) {
         d.set(CRS, "PerspectiveY", &real(s.shift[1]));
     }
     d.set(TIFF, "Orientation", &s.shown(facts.orientation).to_string());
+    write_fine(d, &old.fine, &new.fine, raw);
     if old.extra != new.extra {
         write_extra(d, old.extra.as_deref(), new.extra.as_deref());
     }
@@ -1003,7 +1082,11 @@ pub fn dress(i: &Item, s: &Settings, d: Decoded) -> Decoded {
     }
     let full = look.shape.size(d.full.map(|n| n as usize), f.orientation).map(|n| n as u32);
     let mut px = d.px;
+    let scale = px.size[0].max(px.size[1]) as f32 / d.full[0].max(d.full[1]).max(1) as f32;
     retouch::apply(&mut px, f.orientation, &look.spots, salt(i));
+    if let Some(p) = detail::apply(&px, &look.fine, scale) {
+        px = p;
+    }
     Decoded { px: Base::new(px, f).render(&look), full, ..d }
 }
 
@@ -1013,9 +1096,12 @@ pub fn salt(i: &Item) -> u64 {
 }
 
 /// While a change is being written, the new one is already shown. Returns the number of the change.
-pub fn expect(i: &Item, look: Look) -> u64 {
+pub fn expect(i: &Item, c: &Change) -> u64 {
     let mut s = (*of(i)).clone();
-    s.look = look;
+    s.look = c.look.clone().unwrap_or(s.look);
+    s.versions = c.versions.clone().unwrap_or(s.versions);
+    s.words = c.words.clone().unwrap_or(s.words);
+    s.caption = c.caption.clone().unwrap_or(s.caption);
     let age = changed();
     store().pending.insert(i.path.clone(), (age, Arc::new(s)));
     age
@@ -1036,6 +1122,9 @@ pub struct Change {
     pub look: Option<Look>,
     pub stars: Option<u8>,
     pub label: Option<u8>,
+    pub versions: Option<Arc<Vec<Version>>>,
+    pub words: Option<Arc<Vec<String>>>,
+    pub caption: Option<String>,
     /// Number of the settings change that should be written.
     pub age: u64,
 }
@@ -1057,9 +1146,24 @@ pub fn save(i: &Item, change: &Change) -> Result<Item, String> {
             Some(None) => d.remove(XAP, "Label"),
             None => {}
         }
+        if let Some(v) = &change.versions {
+            let text = |v: &Version| format!("{}\n{}", v.name, pack(&v.look, is_raw(i)).text());
+            d.set_list(BLESK, "Versions", "Seq", &v.iter().map(text).collect::<Vec<_>>());
+        }
+        if let Some(w) = &change.words {
+            d.set_list(DC, "subject", "Bag", w);
+        }
+        if let Some(c) = &change.caption {
+            d.set_list(DC, "description", "Alt", &Some(c.clone()).filter(|c| !c.is_empty()).into_iter().collect::<Vec<_>>());
+        }
         d.set(XAP, "MetadataDate", &stamp());
     };
-    if embed::holds(&i.ext) { save_inside(i, edit) } else { save_beside(i, edit) }
+    let was = change.look.as_ref().map(|_| of(i).look.clone());
+    let new = if embed::holds(&i.ext) { save_inside(i, edit) } else { save_beside(i, edit) }?;
+    if let (Some(was), Some(l)) = (was, &change.look) {
+        crate::history::add(&i.path, &was, l, is_raw(i));
+    }
+    Ok(new)
 }
 
 impl Settings {
@@ -1417,7 +1521,7 @@ mod tests {
         let mut d = Doc::parse(&t).unwrap();
         let s = read(&d, true);
         assert_eq!((s.stars, s.look.exposure, s.look.contrast), (Some(4), 1.0, 0.0));
-        assert!(s.look.locals[0].foreign && !s.look.locals[0].acts() && s.hidden.len() == 2);
+        assert!(s.look.locals[0].foreign && !s.look.locals[0].acts() && s.hidden.len() == 1);
         let mut new = s.look.clone();
         Arc::make_mut(&mut new.locals).push(Local::new("Jas".into(), Area::Light([0.0, 0.0, 0.3, 0.5])));
         write(&mut d, &s.look, &new, true, &Facts::default());
@@ -1448,7 +1552,7 @@ mod tests {
         let i = only(&d, "Photo 1.RAF");
         assert!(i.side.is_none() && *known(&i).unwrap() == Settings::default());
         let look = busy_look(true);
-        let new = save(&i, &Change { look: Some(look.clone()), stars: Some(3), age: 1, label: None }).unwrap();
+        let new = save(&i, &Change { look: Some(look.clone()), stars: Some(3), age: 1, ..Change::default() }).unwrap();
         same(&look, &of(&new).look);
         // Even after reading the folder again it is the same photo with the same settings.
         let seen = only(&d, "Photo 1.RAF");
@@ -1481,7 +1585,7 @@ mod tests {
         let picture = |p: &Path| crate::decode::system(&only(p, "a.jpg"), 300, None, &|| true).unwrap();
         let old = picture(&d);
         let look = busy_look(false);
-        let new = save(&i, &Change { look: Some(look.clone()), stars: Some(4), age: 1, label: None }).unwrap();
+        let new = save(&i, &Change { look: Some(look.clone()), stars: Some(4), age: 1, ..Change::default() }).unwrap();
         assert!(new.id != i.id && !d.join("a.xmp").exists());
         assert_eq!(only(&d, "a.jpg").id, new.id);
         // The orientation is in EXIF or in XMP; the result on screen must be turned exactly once.
@@ -1495,7 +1599,7 @@ mod tests {
         assert!(far * 100 < want.px.len(), "{far} of {}", want.px.len());
         // A photo someone changed in the meantime is not overwritten.
         assert!(save(&i, &Change { stars: Some(1), ..Change::default() }).is_err());
-        let back = save(&new, &Change { look: Some(Look::default()), stars: None, age: 2, label: None }).unwrap();
+        let back = save(&new, &Change { look: Some(Look::default()), stars: None, age: 2, ..Change::default() }).unwrap();
         let plain = dress(&back, &of(&back), picture(&d));
         assert!(plain.px.size == old.px.size && plain.px.px == old.px.px);
         assert_eq!(of(&back).stars, Some(4));
@@ -1510,7 +1614,7 @@ mod tests {
         img.save(d.join("a.png")).unwrap();
         let i = only(&d, "a.png");
         let look = Look { shape: Shape { orientation: 6, ..Shape::default() }, ..Look::default() };
-        let new = save(&i, &Change { look: Some(look), stars: None, age: 1, label: None }).unwrap();
+        let new = save(&i, &Change { look: Some(look), stars: None, age: 1, ..Change::default() }).unwrap();
         let raw = crate::decode::system(&new, 300, None, &|| true).unwrap();
         assert_eq!(dress(&new, &of(&new), raw).px.size, [40, 60]);
         std::fs::remove_dir_all(&d).unwrap();
@@ -1555,5 +1659,53 @@ mod tests {
             assert_eq!(again.look.locals, s.look.locals);
             assert_eq!(again.look.extra, s.look.extra);
         }
+    }
+
+    #[test]
+    fn words_and_versions_go_with_the_photo() {
+        let d = dir("words");
+        for (from, name) in [(None, "a.arw"), (Some("samples/Landscape 04.jpg"), "b.jpg")] {
+            match from {
+                Some(f) => drop(std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(f), d.join(name)).unwrap()),
+                None => std::fs::write(d.join(name), b"raw").unwrap(),
+            }
+            let i = only(&d, name);
+            let words = Arc::new(vec!["Tatry & more".to_owned(), "leto".to_owned()]);
+            let mut look = Look { exposure: 0.5, ..Look::default() };
+            look.tweak(|x| x.gray = true);
+            let versions = Arc::new(vec![Version { name: "Čierno-biela <1>".into(), look: look.clone() }]);
+            let change = Change { words: Some(words.clone()), caption: Some("Ráno \"doma\"".into()), versions: Some(versions.clone()), ..Change::default() };
+            save(&i, &change).unwrap();
+            // Everything is read again from the disk.
+            let doc = fetch(&only(&d, name)).unwrap().unwrap();
+            let s = read(&doc, is_raw(&i));
+            assert_eq!((&s.words, s.caption.as_str(), &s.versions), (&words, "Ráno \"doma\"", &versions), "{name}");
+            assert_eq!(s.look, Look::default());
+            save(&only(&d, name), &Change { words: Some(Arc::default()), caption: Some(String::new()), versions: Some(Arc::default()), ..Change::default() }).unwrap();
+            let s = read(&fetch(&only(&d, name)).unwrap().unwrap(), is_raw(&i));
+            assert!(s.words.is_empty() && s.caption.is_empty() && s.versions.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sharpness_and_noise() {
+        for raw in [false, true] {
+            let look = Look {
+                fine: Fine { sharp: 0.4, radius: 1.6, edges: 0.3, noise: 0.25, color: 0.2, grain: 0.5, size: 0.6 },
+                ..Look::default()
+            };
+            let mut d = Doc::blank();
+            write(&mut d, &Look::default(), &look, raw, &Facts::default());
+            let f = read(&d, raw).look.fine;
+            for (a, b) in [(f.sharp, 0.4), (f.edges, 0.3), (f.noise, 0.25), (f.color, 0.2), (f.grain, 0.5), (f.size, 0.6)] {
+                assert!((a - b).abs() < 0.01, "{raw} {f:?}");
+            }
+            assert_eq!(f.radius, 1.6);
+        }
+        // What Lightroom gives every RAW is not an edit.
+        let mut d = Doc::blank();
+        write(&mut d, &Look::default(), &Look { exposure: 1.0, ..Look::default() }, true, &Facts::default());
+        assert!(d.has(CRS, "Sharpness") && read(&d, true).look.fine == Fine::default());
     }
 }

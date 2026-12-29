@@ -6,6 +6,9 @@ use crate::actions::{self, First};
 use crate::app::App;
 use crate::color::{self, Swatch};
 use crate::decode;
+use crate::detail::{self, Fine};
+use crate::sky;
+use crate::upright;
 use crate::edit::{self, Base, Facts, Look, Shape, Show, WHOLE};
 use crate::kit;
 use crate::mac::Pixels;
@@ -13,11 +16,11 @@ use crate::mask::{Area, Local, Part, Sliders, Stroke as Paint};
 use crate::model;
 use crate::retouch::{self, Spot};
 use crate::scan::Item;
-use crate::settings;
+use crate::history::Past;
+use crate::settings::{self, Change, Version};
 use crate::{panel, stage};
 use eframe::egui::{self, ColorImage, Id, Key, Rect, TextureHandle, TextureOptions, Vec2, pos2};
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
@@ -50,12 +53,17 @@ struct Ready {
 }
 
 enum Msg {
+    /// States saved in earlier sessions.
+    Past(Vec<Past>),
     Opened { facts: Facts, px: [usize; 2], full: [u32; 2] },
     Ready(Ready),
     /// The photo in full resolution is ready.
     Big,
     Picked(Option<Swatch>),
     Neutral(Option<[f32; 2]>),
+    Zone(Option<Paint>, Zone),
+    Auto(Box<Look>),
+    Upright(Option<Shape>),
     Painted(Option<Paint>),
     Object(Option<Paint>, bool),
     /// Source for a repaired place that Lightroom will use.
@@ -76,11 +84,26 @@ struct Job {
     modern: bool,
 }
 
+/// A part of the photo that is found by itself.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Zone {
+    Sky,
+    Subject,
+    Behind,
+}
+
 enum Order {
+    Past,
     Show(u64, Job),
     Big(Pixels),
     Pick(Look, [f32; 2]),
     Neutral([f32; 2], bool),
+    /// The whole sky or everything behind the subject.
+    Zone(Zone),
+    /// Light that suits the photo.
+    Auto(Look),
+    /// Perspective by the lines in the photo.
+    Upright(Shape),
     Layer(Look, Swatch),
     /// The object at a place of the unturned photo.
     /// `true` when a layer should come of it, otherwise it gets removed.
@@ -181,6 +204,8 @@ pub enum Tab {
     Detail,
     Shape,
     Fix,
+    /// Presets, versions and history.
+    Looks,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -301,6 +326,16 @@ pub struct Editor {
     settled: Look,
     /// Message to be shown.
     pub news: Option<String>,
+    /// Shown instead of the edits while the mouse is over a preset, a version or a step.
+    pub peek: Option<Look>,
+    pub versions: Arc<Vec<Version>>,
+    /// Versions at opening.
+    kept: Arc<Vec<Version>>,
+    /// States saved earlier; `None` until someone wants to see them.
+    pub saved: Option<Vec<Past>>,
+    asked_past: bool,
+    /// The name being written: of a preset (`true`) or of a version.
+    pub naming: Option<(bool, String)>,
 }
 
 pub const RATIOS: [(&str, Option<f32>); 8] = [
@@ -323,15 +358,41 @@ struct Level {
     healed: Vec<Spot>,
     /// Was the better fill at hand?
     modern: bool,
+    /// The healed photo with sharpening and noise reduction, and what it was made with.
+    tuned: Option<Base>,
+    fine: Fine,
+    /// Size against the full photo.
+    scale: f32,
 }
 
 impl Level {
-    fn new(first: Base) -> Self {
-        Self { first, now: None, healed: Vec::new(), modern: false }
+    fn new(first: Base, full: [u32; 2]) -> Self {
+        let long = |s: [f32; 2]| s[0].max(s[1]).max(1.0);
+        let scale = long(first.size()) / long(full.map(|n| n as f32));
+        Self { first, now: None, healed: Vec::new(), modern: false, tuned: None, fine: Fine::default(), scale }
+    }
+
+    fn healed(&self) -> &Base {
+        self.now.as_ref().unwrap_or(&self.first)
     }
 
     fn base(&self) -> &Base {
-        self.now.as_ref().unwrap_or(&self.first)
+        self.tuned.as_ref().unwrap_or(self.healed())
+    }
+
+    /// Repairs, then sharpening and noise. Returns whether the picture changed.
+    fn prepare(&mut self, look: &Look, salt: u64, found: impl FnMut(&Spot, [f32; 2])) -> bool {
+        let changed = self.heal(&look.spots, salt, found);
+        // Grain is drawn over the finished picture.
+        let f = Fine { grain: 0.0, size: 0.0, ..look.fine };
+        if !changed && f == self.fine {
+            return false;
+        }
+        self.fine = f;
+        let b = self.healed();
+        let made = detail::apply(b.pixels(), &f, self.scale).map(|p| Base::new(p, b.facts));
+        let was = std::mem::replace(&mut self.tuned, made).is_some();
+        changed || was || self.tuned.is_some()
     }
 
     /// Adds repairs; finished ones are not computed again. Returns whether the picture changed.
@@ -350,7 +411,7 @@ impl Level {
             return true;
         }
         let from = if kept { known } else { 0 };
-        let start = if kept { self.base() } else { &self.first };
+        let start = if kept { self.healed() } else { &self.first };
         let (mut px, facts) = (start.pixels().clone(), start.facts);
         for s in &spots[from..] {
             if s.kind == retouch::Kind::Smart
@@ -402,7 +463,7 @@ fn run(i: &Item, target: u32, todo: &Receiver<Order>, send: impl Fn(Msg) -> bool
         return;
     }
     let salt = settings::salt(i);
-    let mut sharp = Level::new(Base::new(d.px, facts));
+    let mut sharp = Level::new(Base::new(d.px, facts), d.full);
     let mut small = sharp.first.smaller(QUICK);
     let mut big: Option<Level> = None;
     let mut whole: Option<Job> = None;
@@ -428,7 +489,7 @@ fn run(i: &Item, target: u32, todo: &Receiver<Order>, send: impl Fn(Msg) -> bool
                     true
                 }
                 Order::Big(px) => {
-                    big = Some(Level::new(Base::new(px, facts)));
+                    big = Some(Level::new(Base::new(px, facts), d.full));
                     send(Msg::Big)
                 }
                 Order::Pick(l, p) => send(Msg::Picked(Swatch::new(sharp.base().pick(&l, p)))),
@@ -438,6 +499,20 @@ fn run(i: &Item, target: u32, todo: &Receiver<Order>, send: impl Fn(Msg) -> bool
                     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| retouch::object(b.pixels(), b.facts.orientation, p, if layer { retouch::TIGHT } else { retouch::EDGE })));
                     send(Msg::Object(made.ok().flatten(), layer))
                 }
+                Order::Zone(z) => {
+                    let b = sharp.healed();
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match z {
+                        Zone::Sky => sky::sky(b.pixels(), facts.orientation),
+                        Zone::Behind | Zone::Subject => sky::subject(b.pixels(), facts.orientation),
+                    }));
+                    send(Msg::Zone(made.ok().flatten(), z))
+                }
+                Order::Auto(l) => send(Msg::Auto(Box::new(sharp.base().auto(&l)))),
+                Order::Upright(s) => {
+                    let b = sharp.healed();
+                    send(Msg::Upright(upright::upright(b.pixels(), facts.orientation, &s, b.size())))
+                }
+                Order::Past => send(Msg::Past(crate::history::of(&i.path, i.kind == decode::Kind::Raw))),
                 Order::Layer(l, s) => send(Msg::Painted(sharp.base().color_mask(&l, &s))),
             };
         }
@@ -454,7 +529,7 @@ fn run(i: &Item, target: u32, todo: &Receiver<Order>, send: impl Fn(Msg) -> bool
         };
         let mut close = false;
         if let (Some(p), Some(b)) = (job.part, &mut big) {
-            b.heal(&job.look.spots, salt, |_, _| {});
+            b.prepare(&job.look, salt, |_, _| {});
             let (after, at) = b.base().render_part(&job.look, job.show.as_ref(), p);
             let before = job.compare.then(|| b.first.render_part(&plain, None, p).0);
             if !send(ready(Some(at), after, before, true)) {
@@ -469,7 +544,7 @@ fn run(i: &Item, target: u32, todo: &Receiver<Order>, send: impl Fn(Msg) -> bool
         if whole.as_ref() == Some(&same) {
             continue;
         }
-        let healed = sharp.heal(&job.look.spots, salt, |s, d| {
+        let healed = sharp.prepare(&job.look, salt, |s, d| {
             send(Msg::Source(s.strokes.clone(), d));
         });
         if healed {
@@ -553,6 +628,12 @@ impl Editor {
             past: Vec::new(),
             future: Vec::new(),
             news: None,
+            peek: None,
+            versions: s.versions.clone(),
+            kept: s.versions.clone(),
+            saved: None,
+            asked_past: false,
+            naming: None,
         }
     }
 
@@ -798,6 +879,38 @@ impl Editor {
         }
     }
 
+    /// Steps of this session, the oldest first, and which one is current.
+    pub fn steps(&self) -> (Vec<&Look>, usize) {
+        let all: Vec<_> = self.past.iter().chain([&self.look]).chain(self.future.iter().rev()).collect();
+        (all, self.past.len())
+    }
+
+    /// Goes to a step from the list above.
+    pub fn go(&mut self, to: usize) {
+        self.settle();
+        while self.past.len() > to {
+            self.undo();
+        }
+        while self.past.len() < to && self.can_redo() {
+            self.redo();
+        }
+    }
+
+    /// Puts a whole look on the photo, as one step.
+    pub fn wear(&mut self, l: Look) {
+        self.settle();
+        self.look = l;
+        self.settle();
+        self.landed();
+    }
+
+    /// The panel wants to show what was saved earlier; it is read in the background.
+    pub fn want_past(&mut self) {
+        if !std::mem::replace(&mut self.asked_past, true) {
+            let _ = self.jobs.send(Order::Past);
+        }
+    }
+
     fn landed(&mut self) {
         self.settled = self.look.clone();
         self.wish = self.look.shape;
@@ -826,6 +939,22 @@ impl Editor {
         };
     }
 
+    pub fn find_zone(&mut self, z: Zone) {
+        self.seeking = self.jobs.send(Order::Zone(z)).is_ok();
+    }
+
+    pub fn auto_light(&mut self) {
+        let _ = self.jobs.send(Order::Auto(self.look.clone()));
+    }
+
+    /// Leveling by hand is undone, the lines decide.
+    pub fn upright(&mut self) {
+        if self.look.shape.angle != 0.0 {
+            self.whole_photo();
+        }
+        let _ = self.jobs.send(Order::Upright(self.look.shape));
+    }
+
     pub fn layer_from_color(&mut self) {
         if let Some(s) = self.look.colors.get(self.swatch) {
             let _ = self.jobs.send(Order::Layer(self.look.clone(), *s));
@@ -834,6 +963,9 @@ impl Editor {
 
     /// What should be visible: the whole photo when cropping.
     fn shown(&self) -> Job {
+        if let Some(l) = &self.peek {
+            return Job { look: l.clone(), warn: self.prefs.warn, compare: false, show: None, part: self.part.filter(|_| self.big.1), modern: model::ready() };
+        }
         let mut look = self.look.clone();
         if let Some(p) = self.photo.filter(|_| self.tool == Tool::Crop) {
             look.shape = look.shape.around(p.plain());
@@ -846,6 +978,9 @@ impl Editor {
 
     /// The shape the photo is currently shown with.
     pub fn shown_shape(&self) -> Shape {
+        if let Some(l) = &self.peek {
+            return l.shape;
+        }
         match self.photo {
             Some(p) if self.tool == Tool::Crop => self.look.shape.around(p.plain()),
             _ => self.look.shape,
@@ -877,6 +1012,12 @@ impl Editor {
                     let _ = jobs.send(Order::Big(d.px));
                     ctx.request_repaint();
                 }
+                // Then the slow way with more detail takes its place.
+                let made = std::panic::catch_unwind(|| decode::finely(&item, target, false));
+                if let Some(px) = made.ok().flatten() {
+                    let _ = jobs.send(Order::Big(px));
+                    ctx.request_repaint();
+                }
             });
         }
     }
@@ -896,7 +1037,12 @@ impl Editor {
                     }
                 }
                 Msg::Failed => self.failed = true,
-                Msg::Big => self.big.1 = true,
+                Msg::Big => {
+                    // The second one is finer, what is on screen has to be drawn from it again.
+                    if std::mem::replace(&mut self.big.1, true) {
+                        self.asked = None;
+                    }
+                }
                 // We care only about the newest result.
                 Msg::Ready(r) if r.part.is_some() => part = Some(r),
                 Msg::Ready(r) => whole = Some(r),
@@ -909,6 +1055,36 @@ impl Editor {
                         [self.look.temperature, self.look.tint] = w;
                     }
                 }
+                Msg::Zone(found, z) => {
+                    self.seeking = false;
+                    match (found, z) {
+                        (Some(s), Zone::Sky) => self.add_layer(Area::Brush(Arc::new(vec![s])), tr("Sky")),
+                        (Some(s), Zone::Subject) => self.add_layer(Area::Brush(Arc::new(vec![s])), tr("Subject")),
+                        (Some(s), Zone::Behind) => {
+                            self.add_layer(Area::Brush(Arc::new(vec![s])), tr("Surroundings"));
+                            if let Some(l) = self.layer_mut() {
+                                l.parts[0].inverted = true;
+                            }
+                        }
+                        (None, Zone::Sky) => self.news = Some(tr("No sky was recognized in the photo").into()),
+                        (None, _) => self.news = Some(tr("Nothing stands out from the background here").into()),
+                    }
+                }
+                Msg::Auto(l) => {
+                    let to = &mut self.look;
+                    (to.exposure, to.contrast, to.highlights) = (l.exposure, l.contrast, l.highlights);
+                    (to.shadows, to.whites, to.blacks) = (l.shadows, l.whites, l.blacks);
+                }
+                Msg::Upright(Some(s)) => {
+                    let to = &mut self.look.shape;
+                    if (s.rotate, s.persp_h, s.persp_v) == (0.0, 0.0, 0.0) {
+                        self.news = Some(tr("The lines in the photo are already straight").into());
+                    }
+                    (to.rotate, to.persp_h, to.persp_v, to.scale, to.shift) = (s.rotate, s.persp_h, s.persp_v, s.scale, s.shift);
+                    self.wish = *to;
+                }
+                Msg::Past(p) => self.saved = Some(p),
+                Msg::Upright(None) => self.news = Some(tr("There are too few straight lines in the photo").into()),
                 Msg::Neutral(None) => self.news = Some(tr("This place is too bright or too dark, try another gray one").into()),
                 Msg::Painted(Some(s)) => {
                     self.show_color = false;
@@ -1034,6 +1210,8 @@ impl Editor {
                     out = Some(Press::Copy);
                 } else if i.modifiers.shift && hit(Key::V) {
                     out = Some(Press::Paste);
+                } else if i.modifiers.shift && hit(Key::E) {
+                    out = Some(Press::Export);
                 }
                 return;
             }
@@ -1060,6 +1238,9 @@ impl Editor {
             }
             if hit(Key::E) {
                 out = Some(Press::Done);
+            }
+            if hit(Key::A) {
+                self.auto_light();
             }
             if hit(Key::M) {
                 self.flip_mask();
@@ -1107,34 +1288,20 @@ impl Editor {
 
 // ---------------------------------------------------------------- finished copy
 
-/// Saves an edited copy next to the original photo in full resolution.
-pub fn export(item: &Item, look: &Look) -> Result<PathBuf, String> {
-    let mut d = decode::full_p3(item).ok_or(tr("The photo couldn't be read."))?;
-    let facts = settings::facts(item, true);
-    retouch::apply(&mut d, facts.orientation, &look.spots, settings::salt(item));
-    let out = Base::new(d, facts).render(look);
-    let dir = item.path.parent().ok_or(tr("Unknown folder."))?;
-    let stem = item.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = dir.join(format!(".blesk-{}-{stem}.jpg", std::process::id()));
-    let saved = crate::mac::save_edited(&out, &item.path, &tmp);
-    let done = if saved { place(&tmp, dir, &stem) } else { None };
-    done.ok_or_else(|| {
-        let _ = std::fs::remove_file(&tmp);
-        tr("The copy couldn't be saved. Can this folder be written to?").to_owned()
+/// Automatic light for a photo that is not open; the rest of its edits stays.
+pub fn auto_look(i: &Item, old: &Look) -> Option<Look> {
+    let d = std::panic::catch_unwind(|| decode::system(i, 1200, None, &|| true)).ok()??;
+    let facts = Facts { orientation: d.turn.max(1), ..settings::facts(i, true) };
+    let l = Base::new(d.px, facts).auto(old);
+    Some(Look {
+        exposure: l.exposure,
+        contrast: l.contrast,
+        highlights: l.highlights,
+        shadows: l.shadows,
+        whites: l.whites,
+        blacks: l.blacks,
+        ..old.clone()
     })
-}
-
-/// Finds a free name; never overwrites anything existing.
-fn place(tmp: &Path, dir: &Path, stem: &str) -> Option<PathBuf> {
-    let name = trf("{} edited", &[&stem]);
-    for n in 1..1000 {
-        let more = if n == 1 { String::new() } else { format!(" {n}") };
-        let to = dir.join(format!("{name}{more}.jpg"));
-        if to.symlink_metadata().is_err() {
-            return std::fs::rename(tmp, &to).is_ok().then_some(to);
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------- window
@@ -1217,20 +1384,10 @@ impl App {
                 }
                 None => self.say(tr("First copy the edits from another photo (⇧⌘C)")),
             },
-            Some(Press::Export) => {
-                let (item, look) = (e.item.clone(), e.look.clone());
-                self.say(tr("Saving a new JPG…"));
-                self.in_background(&ctx, move || {
-                    let made = std::panic::catch_unwind(|| export(&item, &look));
-                    match made.unwrap_or_else(|_| Err(tr("Saving failed.").into())) {
-                        Ok(p) => actions::Outcome::Saved(p),
-                        Err(t) => actions::Outcome::Said(t),
-                    }
-                });
-            }
+            Some(Press::Export) => self.ask_export(vec![e.item.clone()], Some(e.look.clone())),
         }
         if end != End::Stay
-            && e.look != e.start
+            && (e.look != e.start || e.versions != e.kept)
             && let Some(p) = &e.photo
         {
             // A layer with nothing in it would only be in the way in the file.
@@ -1243,7 +1400,9 @@ impl App {
             let drawn = e.drawn.as_ref().filter(|(l, clean, _)| *clean && *l == e.look);
             let tex = e.after.clone().filter(|_| drawn.is_some());
             let sharp = drawn.is_some_and(|d| d.2);
-            self.keep_look(&e.item, e.look.clone(), tex, full, sharp);
+            let look = Some(e.look.clone()).filter(|l| *l != e.start);
+            let versions = Some(e.versions.clone()).filter(|v| *v != e.kept);
+            self.keep_change(&e.item, Change { look, versions, ..Change::default() }, tex, full, sharp);
         }
         end
     }
@@ -1303,6 +1462,13 @@ pub fn demo(e: &mut Editor, scene: &str) {
             e.prefs.object = true;
             e.seek([0.5, 0.6], false);
         }
+        "looks" => {
+            e.prefs.tab = Tab::Looks;
+            e.past = vec![Look::default(), Look { exposure: 0.4, ..Look::default() }];
+            e.versions = Arc::new(vec![Version { name: trf("Version {}", &[&1]), look: Look::default() }]);
+        }
+        "sky" => e.find_zone(Zone::Sky),
+        "behind" => e.find_zone(Zone::Behind),
         "thing" => {
             e.take(Tool::Thing);
             e.seek([0.5, 0.6], true);
@@ -1318,7 +1484,7 @@ mod tests {
     use super::*;
 
     fn editor() -> Editor {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/Landscape 04.jpg");
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/Landscape 04.jpg");
         let size = std::fs::metadata(&src).unwrap().len();
         let item = crate::scan::make_item(src, size, 1, 1, 1, false).unwrap();
         Editor::new(Arc::new(item), 900, First::None, &egui::Context::default())

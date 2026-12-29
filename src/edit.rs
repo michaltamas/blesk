@@ -3,6 +3,7 @@
 
 use crate::mac::Pixels;
 use crate::color::{self, Cube, Swatch};
+use crate::detail::{Fine, Grain};
 use crate::mask::{Local, Weight};
 use crate::retouch::Spot;
 use eframe::egui::Color32;
@@ -40,6 +41,8 @@ pub struct Look {
     pub colors: Arc<Vec<Swatch>>,
     /// Removed and healed places.
     pub spots: Arc<Vec<Spot>>,
+    /// Sharpening, noise and grain. The first two are done on the pixels before all else, see `detail`.
+    pub fine: Fine,
 }
 
 impl Look {
@@ -284,6 +287,33 @@ impl Shape {
             Shape { crop: [mid[0] - h[0], mid[1] - h[1], mid[0] + h[0], mid[1] + h[1]], angle, ..*self }
         };
         at(0.02).towards(at(1.0), size)
+    }
+
+    /// The opposite of `warp`: where a place of the original (0 to 1) ends up in the corrected photo.
+    pub fn unwarp(&self, [u, v]: [f32; 2], size: [f32; 2]) -> [f32; 2] {
+        let long = size[0].max(size[1]);
+        let k = [size[0] / long, size[1] / long];
+        let to = [(u - 0.5) * 2.0 * k[0], (v - 0.5) * 2.0 * k[1]];
+        let (mut x, mut y) = (to[0], to[1]);
+        for _ in 0..if self.distortion == 0.0 { 0 } else { 6 } {
+            let m = 1.0 - self.distortion * 0.18 * (x * x + y * y);
+            (x, y) = (to[0] / m, to[1] / m);
+        }
+        let m = 1.0 / (1.0 - self.persp_h * 0.3 * x - self.persp_v * 0.3 * y).max(0.05);
+        (x, y) = (x * m, y * m);
+        let (s, c) = self.rotate.to_radians().sin_cos();
+        (x, y) = (x * c - y * s, y * c + x * s);
+        x = x * self.scale + self.shift[0] * 0.02;
+        y = y * self.scale - self.shift[1] * 0.02;
+        [x / k[0] * 0.5 + 0.5, y / k[1] * 0.5 + 0.5]
+    }
+
+    /// Is there a piece of the photo everywhere, with no empty corners after the perspective?
+    pub fn covers(&self, size: [f32; 2]) -> bool {
+        let turn = self.rotate.to_radians().sin_cos();
+        (0..=16).map(|i| i as f32 / 16.0).all(|t| {
+            [[t, 0.0], [t, 1.0], [0.0, t], [1.0, t]].into_iter().all(|p| self.warp(p, size, turn).iter().all(|v| (0.0..=1.0).contains(v)))
+        })
     }
 
     /// Perspective: from a place in the corrected photo (0 to 1) to a place in the original.
@@ -679,7 +709,6 @@ impl Base {
             Some(Show::Mask(l)) => Some(Weight::new(l, plain)),
             _ => None,
         };
-        let simple = tone.none && locals.is_empty() && show.is_none() && only.is_none();
         let texture = look.texture != 0.0 || locals.iter().any(|l| l.1.texture != 0.0);
         let fine = texture.then(|| self.fine.get_or_init(|| Around::new(&self.px, 1200, 1)));
         let turn = s.rotate.to_radians().sin_cos();
@@ -689,6 +718,13 @@ impl Base {
             let (p, q) = (p * f.w, q * f.h);
             [(f.from[0] + p * f.x[0] + q * f.y[0]) / plain[0], (f.from[1] + p * f.x[1] + q * f.y[1]) / plain[1]]
         };
+        let step = {
+            let a = place(0.5, 0.5);
+            let b = place(1.5, 0.5);
+            [b[0] - a[0], b[1] - a[1]]
+        };
+        let grain = Grain::new(&look.fine, plain.map(|n| n as usize), step);
+        let simple = grain.is_none() && tone.none && locals.is_empty() && show.is_none() && only.is_none();
         let [sw, sh] = self.px.size;
         let straight = !warped && s.angle == 0.0 && o == file;
         let corner = turned(file, place(0.0, 0.0));
@@ -759,6 +795,10 @@ impl Base {
                         let y = luma(mixed) * 0.8 + 0.06;
                         mixed = mixed.map(|v| y + (v - y) * k);
                     }
+                    if let Some(g) = &grain {
+                        let [x, y] = unturned(file, [u, v]);
+                        mixed = g.apply(mixed, x, y);
+                    }
                     mixed
                 };
                 let b = c.map(|f| (f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
@@ -781,6 +821,54 @@ impl Base {
         });
         let real = [from[0] as f32 / w as f32, from[1] as f32 / h as f32, to[0] as f32 / w as f32, to[1] as f32 / h as f32];
         (Pixels { size, px }, real)
+    }
+
+    /// Settings of light that suit the photo; colors, crop and the rest stay as they are.
+    pub fn auto(&self, look: &Look) -> Look {
+        let small = self.smaller(360);
+        let base = small.as_ref().unwrap_or(self);
+        let start = Look {
+            exposure: 0.0, contrast: 0.0, highlights: 0.0, shadows: 0.0, whites: 0.0, blacks: 0.0, vignette: 0.0,
+            fine: Fine::default(), locals: Arc::default(), spots: Arc::default(), ..look.clone()
+        };
+        // Brightness below which the given shares of the photo lie.
+        let shares = |l: &Look| {
+            let mut n = [0usize; 256];
+            let p = base.render(l);
+            let mut all = 0;
+            for c in p.px.iter().filter(|c| **c != EMPTY) {
+                n[(luma([c.r(), c.g(), c.b()].map(|b| b as f32)) + 0.5) as usize & 255] += 1;
+                all += 1;
+            }
+            move |share: f32| {
+                let mut left = (all as f32 * share) as usize;
+                n.iter().position(|c| { let is = *c > left; left = left.saturating_sub(*c); is }).unwrap_or(255) as f32 / 255.0
+            }
+        };
+        // Finds the position of a slider that brings the measured value to the goal.
+        let find = |from: f32, to: f32, goal: f32, value: &dyn Fn(f32) -> f32| {
+            let (mut a, mut b) = (from, to);
+            for _ in 0..8 {
+                let m = (a + b) * 0.5;
+                if value(m) < goal { a = m } else { b = m }
+            }
+            (a + b) * 0.5
+        };
+        let mut l = start.clone();
+        let middle = |l: &Look| { let s = shares(l); (s(0.25) + s(0.5) * 2.0 + s(0.75)) / 4.0 };
+        let wish = find(-2.0, 2.5, 0.43, &|v| middle(&Look { exposure: v, ..start.clone() }));
+        // A night or a snow scene should stay what it is.
+        l.exposure = (wish * 0.6 * 20.0).round() / 20.0;
+        let s = shares(&l);
+        let part = |v: f32, max: f32| (v.clamp(0.0, 1.0) * max * 100.0).round() / 100.0;
+        l.highlights = -part((s(0.95) - 0.78) / 0.2, 0.7);
+        l.shadows = part((0.2 - s(0.12)) / 0.2, 0.5);
+        l.whites = (find(-0.4, 0.5, 0.965, &|v| shares(&Look { whites: v, ..l.clone() })(0.995)) * 100.0).round() / 100.0;
+        l.blacks = (find(-0.5, 0.3, 0.02, &|v| shares(&Look { blacks: v, ..l.clone() })(0.005)) * 100.0).round() / 100.0;
+        Look {
+            exposure: l.exposure, contrast: 0.0, highlights: l.highlights, shadows: l.shadows, whites: l.whites, blacks: l.blacks,
+            ..look.clone()
+        }
     }
 
     /// White balance that makes the place (0 to 1 in the unrotated photo) gray. For RAW these are kelvins
@@ -940,6 +1028,7 @@ impl Tone {
             locals: Arc::default(),
             colors: Arc::default(),
             spots: Arc::default(),
+            fine: Fine::default(),
             ..l.clone()
         };
         // A black and white photo has no colors, Lightroom skips them then too.

@@ -361,22 +361,33 @@ pub fn load_meta() -> HashMap<u64, Meta> {
 }
 
 fn meta_line(l: &str) -> Option<(u64, Meta)> {
-    let mut p = l.splitn(4, '\t');
+    let mut p = l.split('\t');
     let id = u64::from_str_radix(p.next()?, 16).ok()?;
     let size = [p.next()?.parse().ok()?, p.next()?.parse().ok()?];
     let taken = p.next().filter(|t| !t.is_empty()).map(str::to_owned);
-    Some((id, Meta { taken, size }))
+    // Lines of older versions end here; the rest is read when someone searches by it.
+    let more = p.next().map(|camera| {
+        let lens = p.next().unwrap_or_default().to_owned();
+        let mut at = p.next().unwrap_or_default().split(' ').map(|v| v.parse::<f32>().ok());
+        let place = at.next().flatten().zip(at.next().flatten()).map(|(a, b)| [a, b]);
+        Arc::new(crate::raw::More { camera: camera.to_owned(), lens, place })
+    });
+    Some((id, Meta { taken, size, more }))
+}
+
+fn meta_text(id: u64, m: &Meta) -> String {
+    let clean = |t: &str| t.replace(['\n', '\r', '\t'], " ");
+    let taken = clean(m.taken.as_deref().unwrap_or_default());
+    let more = m.more.as_ref().map_or_else(String::new, |x| {
+        let place = x.place.map_or_else(String::new, |[a, b]| format!("{a} {b}"));
+        format!("\t{}\t{}\t{place}", clean(&x.camera), clean(&x.lens))
+    });
+    format!("{id:016x}\t{}\t{}\t{taken}{more}\n", m.size[0], m.size[1])
 }
 
 pub fn save_meta(new: &[(u64, Meta)]) {
     let Some(f) = cache_dir().map(|d| d.join(META_FILE)) else { return };
-    let text: String = new
-        .iter()
-        .map(|(id, m)| {
-            let taken = m.taken.as_deref().unwrap_or_default().replace(['\n', '\t'], " ");
-            format!("{id:016x}\t{}\t{}\t{taken}\n", m.size[0], m.size[1])
-        })
-        .collect();
+    let text: String = new.iter().map(|(id, m)| meta_text(*id, m)).collect();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
         let _ = f.write_all(text.as_bytes());
     }
@@ -409,6 +420,16 @@ mod tests {
         assert_eq!(at("ratings.txt"), "hodnotenia.txt");
         assert!(old.join("hodnotenia.txt").exists());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn details_old_and_new() {
+        let old = meta_line("00000000000000ff\t10\t20\t2024:05:01 12:33:10").unwrap();
+        assert_eq!((old.0, old.1.size, old.1.more), (255, [10, 20], None));
+        let more = crate::raw::More { camera: "X-T2".into(), lens: "XF 35".into(), place: Some([48.15, -17.1]) };
+        let m = Meta { taken: None, size: [3, 4], more: Some(Arc::new(more)) };
+        let line = meta_text(7, &m);
+        assert_eq!(meta_line(line.trim_end_matches('\n')), Some((7, m)));
     }
 
     fn temp(name: &str, d: &[u8]) -> PathBuf {

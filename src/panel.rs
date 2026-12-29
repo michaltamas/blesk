@@ -3,11 +3,14 @@
 use crate::lang::{self, mark, tr, trf};
 use crate::app::App;
 use crate::color::{self, Swatch};
+use crate::detail::Fine;
 use crate::edit::{self, Extra, Look, Spline, WHOLE};
-use crate::editor::{Editor, Hist, Kind, Press, RATIOS, Tab, Tool};
+use crate::editor::{Editor, Hist, Kind, Press, RATIOS, Tab, Tool, Zone};
 use crate::kit::{self, ACCENT, BG, HOVER, Icon, LINE, PANEL, RAISED, TEXT, WEAK, icon_button};
 use crate::mask::{Area, Local, Part};
 use crate::model;
+use crate::presets;
+use crate::settings::Version;
 use crate::retouch;
 use crate::stage;
 use crate::thumbs::Tier;
@@ -153,6 +156,7 @@ fn slide_at(ui: &mut Ui, name: &str, v: &mut f32, [min, max]: [f32; 2], rest: f3
         "°" => (1.0, 1, true, "°"),
         "1" => (1.0, 0, false, ""),
         "%" => (100.0, 0, false, lang::percent()),
+        " px" => (1.0, 1, false, " px"),
         _ => (100.0, 0, true, ""),
     };
     // Lightroom stores whole numbers, exposure in hundredths.
@@ -325,7 +329,7 @@ pub fn top(ui: &mut Ui, e: &mut Editor, r: Rect, left: f32, stars: u8, can_paste
     let mut kid = ui.new_child(UiBuilder::new().id_salt("top-right").max_rect(row.with_min_x(r.left() + left + 260.0)).layout(Layout::right_to_left(Align::Center)));
     kid.spacing_mut().item_spacing.x = 3.0;
     let ready = e.photo.is_some();
-    if icon_button(&mut kid, Icon::Export, tr("Save as a new full-resolution JPG next to the original"), false, ready).clicked() && ready {
+    if icon_button(&mut kid, Icon::Export, tr("Export a finished copy (⇧⌘E)"), false, ready).clicked() && ready {
         press = Some(Press::Export);
     }
     if icon_button(&mut kid, Icon::Paste, tr("Paste copied edits (⇧⌘V)"), false, can_paste).clicked() {
@@ -393,12 +397,14 @@ pub fn tools(ui: &mut Ui, e: &mut Editor, r: Rect) -> Option<Press> {
     tabs(ui, e);
     let ready = e.photo.is_some();
     let tab = e.prefs.tab;
+    e.peek = None;
     ScrollArea::vertical().id_salt(("edit", tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
         ui.set_width(ui.available_width() - 6.0);
         ui.spacing_mut().item_spacing = vec2(6.0, 1.0);
         ui.add_enabled_ui(ready, |ui| match tab {
             Tab::Shape => shape_tab(ui, e),
             Tab::Fix => fix_tab(ui, e),
+            Tab::Looks => looks_tab(ui, e),
             _ => layered(ui, e, tab),
         });
         ui.add_space(12.0);
@@ -486,6 +492,7 @@ fn tabs(ui: &mut Ui, e: &mut Editor) {
         (Tab::Detail, Icon::Detail, tr("Detail")),
         (Tab::Shape, Icon::Crop, tr("Geometry")),
         (Tab::Fix, Icon::Remove, tr("Retouch")),
+        (Tab::Looks, Icon::List, tr("Looks##tab")),
     ];
     let w = r.width() / all.len() as f32;
     for (i, (t, icon, name)) in all.into_iter().enumerate() {
@@ -600,6 +607,16 @@ fn layers(ui: &mut Ui, e: &mut Editor) {
                             e.take(k.tool());
                         }
                     }
+                    ui.close();
+                }
+            }
+            for (z, name) in [
+                (Zone::Sky, tr("Sky – Blesk finds it")),
+                (Zone::Subject, tr("Subject – what stands out")),
+                (Zone::Behind, tr("Background – everything else")),
+            ] {
+                if ui.button(name).clicked() {
+                    e.find_zone(z);
                     ui.close();
                 }
             }
@@ -961,6 +978,13 @@ fn light_tab(ui: &mut Ui, e: &mut Editor) {
                 None => &mut e.look.$f,
             }
         };
+    }
+    if e.chosen.is_none() {
+        let b = ui.button(tr("Auto##light")).on_hover_text(tr("Sets exposure and dynamic range by the photo (A)"));
+        if b.clicked() {
+            e.auto_light();
+        }
+        ui.add_space(4.0);
     }
     let dirty = *both!(exposure) != 0.0 || *both!(contrast) != 0.0;
     if section(ui, tr("Exposure"), dirty, |ui| {
@@ -1393,6 +1417,35 @@ fn detail_tab(ui: &mut Ui, e: &mut Editor) {
     {
         e.look.vignette = 0.0;
     }
+    if e.chosen.is_some() {
+        return;
+    }
+    let plain = Fine::default();
+    let f = &mut e.look.fine;
+    if section(ui, tr("Sharpening"), f.sharp != 0.0, |ui| {
+        slide_at(ui, tr("Amount"), &mut f.sharp, [0.0, 1.0], 0.0, "%", None);
+        ui.add_enabled_ui(f.sharp > 0.0, |ui| {
+            slide_at(ui, tr("Radius"), &mut f.radius, [0.5, 3.0], 1.0, " px", None);
+            slide_at(ui, tr("Only edges"), &mut f.edges, [0.0, 1.0], 0.0, "%", None);
+        });
+    }) {
+        (f.sharp, f.radius, f.edges) = (0.0, plain.radius, 0.0);
+    }
+    if section(ui, tr("Noise reduction"), f.noise != 0.0 || f.color != 0.0, |ui| {
+        slide_at(ui, tr("Brightness##noise"), &mut f.noise, [0.0, 1.0], 0.0, "%", None);
+        slide_at(ui, tr("Color"), &mut f.color, [0.0, 1.0], 0.0, "%", None);
+        if e.zoom.is_none() {
+            note(ui, tr("Sharpness and noise are best judged at actual size, the Z key zooms in."));
+        }
+    }) {
+        (f.noise, f.color) = (0.0, 0.0);
+    }
+    if section(ui, tr("Film grain"), f.grain != 0.0, |ui| {
+        slide_at(ui, tr("Amount"), &mut f.grain, [0.0, 1.0], 0.0, "%", None);
+        ui.add_enabled_ui(f.grain > 0.0, |ui| slide_at(ui, tr("Grain size"), &mut f.size, [0.0, 1.0], plain.size, "%", None));
+    }) {
+        (f.grain, f.size) = (0.0, plain.size);
+    }
 }
 
 fn shape_tab(ui: &mut Ui, e: &mut Editor) {
@@ -1443,14 +1496,23 @@ fn shape_tab(ui: &mut Ui, e: &mut Editor) {
             }
         });
     });
+    let plain = edit::Shape::default();
     let s = &mut e.look.shape;
-    let dirty = s.persp_h != 0.0 || s.persp_v != 0.0 || s.distortion != 0.0;
+    let dirty = s.persp_h != 0.0 || s.persp_v != 0.0 || s.distortion != 0.0 || s.rotate != 0.0 || s.scale != 1.0;
+    let mut auto = false;
     if section(ui, tr("Perspective and lens"), dirty, |ui| {
+        auto = ui.button(tr("Straighten by the lines")).on_hover_text(tr("Leaning buildings and walls stand up straight")).clicked();
+        ui.add_space(3.0);
         slider(ui, tr("Horizontal"), &mut s.persp_h);
         slider(ui, tr("Vertical"), &mut s.persp_v);
+        slide(ui, tr("Tilt"), &mut s.rotate, [-10.0, 10.0], "°", None);
         slider(ui, tr("Distortion"), &mut s.distortion);
+        slide_at(ui, tr("Enlarge"), &mut s.scale, [0.5, 1.5], 1.0, "%", None);
     }) {
-        (s.persp_h, s.persp_v, s.distortion) = (0.0, 0.0, 0.0);
+        (s.persp_h, s.persp_v, s.distortion, s.rotate, s.scale, s.shift) = (0.0, 0.0, 0.0, 0.0, plain.scale, plain.shift);
+    }
+    if auto {
+        e.upright();
     }
 }
 
@@ -1495,6 +1557,169 @@ fn better_fill(ui: &mut Ui, e: &mut Editor) {
         }
     }
     ui.add_space(4.0);
+}
+
+/// Asks for a name in place; the second value says that it was confirmed.
+fn name_field(ui: &mut Ui, e: &mut Editor, preset: bool) -> Option<String> {
+    let (_, text) = e.naming.as_mut().filter(|n| n.0 == preset)?;
+    let r = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY).hint_text(tr("Name")));
+    if !r.has_focus() && !r.lost_focus() {
+        r.request_focus();
+    }
+    let (mut go, mut stop) = (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)), false);
+    ui.horizontal(|ui| {
+        go |= ui.button(tr("Save")).clicked();
+        stop = ui.button(tr("Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+    });
+    let out = text.trim().to_owned();
+    if stop || go {
+        e.naming = None;
+    }
+    (go && !out.is_empty()).then_some(out)
+}
+
+/// Presets, versions and history: whole looks that go on the photo with one click. Hovering shows them.
+fn looks_tab(ui: &mut Ui, e: &mut Editor) {
+    e.want_past();
+    let raw = e.is_raw();
+    let mut peek = None;
+    let mut wear = None;
+    section(ui, tr("Presets"), false, |ui| {
+        let ctx = ui.ctx().clone();
+        let all = presets::all(move || ctx.request_repaint());
+        let id = Id::unique("preset-search");
+        let mut find: String = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        if all.len() > 12 {
+            ui.add(egui::TextEdit::singleline(&mut find).desired_width(f32::INFINITY).hint_text(tr("Search")));
+            ui.data_mut(|d| d.insert_temp(id, find.clone()));
+            ui.add_space(3.0);
+        } else {
+            find.clear();
+        }
+        let find = find.to_lowercase();
+        let mut theirs = false;
+        for (n, p) in all.iter().enumerate().filter(|(_, p)| p.name.to_lowercase().contains(&find)).take(200) {
+            if !p.own && !std::mem::replace(&mut theirs, true) {
+                ui.add_space(4.0);
+                note(ui, tr("From Lightroom"));
+            }
+            let (r, _) = layer_row(ui, n, Icon::Color, &p.name, false, None);
+            if r.hovered() {
+                peek = Some(p.onto(&e.look, raw));
+            }
+            if r.clicked() {
+                wear = Some(p.onto(&e.look, raw));
+            }
+            if p.own {
+                r.context_menu(|ui| {
+                    if ui.button(tr("Move to Trash")).clicked() {
+                        crate::mac::trash(&p.file);
+                        presets::refresh();
+                        ui.close();
+                    }
+                });
+            }
+        }
+        if all.is_empty() {
+            note(ui, tr("Save how this photo looks and put it on others with one click. Presets from Lightroom work too, drop their .xmp files into the folder."));
+        }
+        ui.add_space(3.0);
+        if let Some(name) = name_field(ui, e, true) {
+            e.news = Some(match presets::save(&name, &e.look, raw) {
+                Ok(()) => trf("Preset {} saved", &[&name]),
+                Err(t) => t,
+            });
+        } else if e.naming.is_none() {
+            ui.horizontal(|ui| {
+                let plain = crate::actions::portable(&e.look) == Look::default();
+                if ui.add_enabled(!plain, egui::Button::new(tr("+ Save as preset"))).clicked() {
+                    e.naming = Some((true, String::new()));
+                }
+                if ui.button(tr("Folder")).on_hover_text(tr("Show the folder with presets in Finder")).clicked() {
+                    if let Some(d) = presets::folder() {
+                        let _ = std::process::Command::new("open").arg(d).spawn();
+                    }
+                    presets::refresh();
+                }
+            });
+        }
+    });
+    section(ui, tr("Versions"), false, |ui| {
+        let mut remove = None;
+        let mut replace = None;
+        for (n, v) in e.versions.iter().enumerate() {
+            let (r, _) = layer_row(ui, n, Icon::Copy, &v.name, v.look == e.look, None);
+            if r.hovered() {
+                peek = Some(v.look.clone());
+            }
+            if r.clicked() {
+                wear = Some(v.look.clone());
+            }
+            r.context_menu(|ui| {
+                if ui.button(tr("Replace with the present look")).clicked() {
+                    replace = Some(n);
+                    ui.close();
+                }
+                if ui.button(tr("Remove")).clicked() {
+                    remove = Some(n);
+                    ui.close();
+                }
+            });
+        }
+        if e.versions.is_empty() {
+            note(ui, tr("One photo can have several looks, for example in color and black and white. They are saved with the photo."));
+        }
+        if let Some(n) = remove {
+            Arc::make_mut(&mut e.versions).remove(n);
+        }
+        if let Some(n) = replace {
+            Arc::make_mut(&mut e.versions)[n].look = e.look.clone();
+        }
+        ui.add_space(3.0);
+        if let Some(name) = name_field(ui, e, false) {
+            let look = e.look.clone();
+            Arc::make_mut(&mut e.versions).push(Version { name, look });
+        } else if e.naming.is_none() && ui.button(tr("+ Save this version")).clicked() {
+            e.naming = Some((false, trf("Version {}", &[&(e.versions.len() + 1)])));
+        }
+    });
+    let mut go = None;
+    section(ui, tr("History"), false, |ui| {
+        let (steps, now) = e.steps();
+        // Newest on top; what was undone is dimmed.
+        for n in (0..steps.len()).rev().take(40) {
+            let name = if n == 0 { tr("As opened") } else { crate::history::what(steps[n - 1], steps[n]) };
+            let r = layer_row(ui, n, if n > now { Icon::Redo } else { Icon::Forward }, name, n == now, None).0;
+            if n != now && r.hovered() {
+                peek = Some(steps[n].clone());
+            }
+            if r.clicked() {
+                go = Some(n);
+            }
+        }
+        let saved = e.saved.as_deref().unwrap_or_default();
+        if !saved.is_empty() {
+            ui.add_space(4.0);
+            note(ui, tr("Saved earlier"));
+        }
+        for (n, p) in saved.iter().enumerate() {
+            let what = saved.get(n + 1).map_or(tr("Before edits"), |b| crate::history::what(&b.look, &p.look));
+            let r = layer_row(ui, 1000 + n, Icon::Info, &format!("{} · {what}", kit::date(p.at)), false, None).0;
+            if r.hovered() {
+                peek = Some(p.look.clone());
+            }
+            if r.clicked() {
+                wear = Some(p.look.clone());
+            }
+        }
+    });
+    if let Some(n) = go {
+        e.go(n);
+    } else if let Some(l) = wear {
+        e.wear(l);
+    } else if e.tool != Tool::Crop {
+        e.peek = peek;
+    }
 }
 
 fn fix_tab(ui: &mut Ui, e: &mut Editor) {

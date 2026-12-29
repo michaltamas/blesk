@@ -61,6 +61,8 @@ pub struct Viewer {
     slides: Option<Instant>,
     /// While the slideshow runs, the display does not go to sleep.
     awake: Option<std::process::Child>,
+    /// The video being played and which one it is.
+    film: Option<(u64, crate::native::Player)>,
 }
 
 /// How long one photo stays in the slideshow.
@@ -98,6 +100,7 @@ impl Viewer {
             edit: None,
             slides: None,
             awake: None,
+            film: None,
         }
     }
 
@@ -137,7 +140,13 @@ impl Viewer {
         self.editor.as_deref_mut()
     }
 
+    /// The video stops; the picture from its beginning is shown again.
+    pub fn stop_film(&mut self) {
+        self.film = None;
+    }
+
     pub fn start_edit(&mut self, first: First) {
+        self.stop_film();
         self.stop_slides();
         self.edit = Some(first);
     }
@@ -254,6 +263,7 @@ impl App {
         // ---------------------------------------------------- keys
         let mut close = false;
         let mut key_zoom = 0;
+        let mut play = false;
         let mut exact = None;
         ctx.input(|i| {
             if i.pointer.delta() != Vec2::ZERO || i.pointer.any_down() {
@@ -263,7 +273,9 @@ impl App {
                 return;
             }
             let n = |k| i.num_presses(k) as isize;
-            let next = n(Key::ArrowRight) + n(Key::ArrowDown) + n(Key::PageDown) + n(Key::Space);
+            let film = self.view.get(v.index).is_some_and(|i| i.kind == Kind::Video);
+            play = film && i.key_pressed(Key::Space);
+            let next = n(Key::ArrowRight) + n(Key::ArrowDown) + n(Key::PageDown) + if film { 0 } else { n(Key::Space) };
             let prev = n(Key::ArrowLeft) + n(Key::ArrowUp) + n(Key::PageUp) + n(Key::Backspace);
             if next != prev {
                 v.step(next - prev, total);
@@ -529,6 +541,38 @@ impl App {
                 WEAK,
             );
         }
+        if v.film.as_ref().is_some_and(|f| f.0 != item.id) {
+            v.stop_film();
+        }
+        if item.kind == Kind::Video {
+            let o = area.center();
+            if v.film.is_none() {
+                p.circle_filled(o, 38.0, Color32::from_black_alpha(150));
+                p.add(egui::Shape::convex_polygon(vec![o + vec2(-11.0, -17.0), o + vec2(19.0, 0.0), o + vec2(-11.0, 17.0)], TEXT, Stroke::NONE));
+                play |= resp.clicked() && pointer.is_some_and(|q| q.distance(o) < 60.0);
+            }
+            match &v.film {
+                Some((_, f)) if play => f.toggle(),
+                None if play => {
+                    v.film = crate::native::Player::new(&item.path).map(|f| (item.id, f));
+                    if v.film.is_none() {
+                        self.say(tr("macOS can't play this video"));
+                    }
+                }
+                _ => {}
+            }
+            if let Some((_, f)) = &mut v.film {
+                // Other things drawn by the app would be under the video, so it makes room for them.
+                let mut room = area.with_max_y(area.bottom().min(strip.top()));
+                if v.info {
+                    room.min.x += 360.0;
+                    room.min.y += 40.0;
+                }
+                let fit = size * (room.width() / size.x).min(room.height() / size.y);
+                f.place((!busy).then(|| Rect::from_center_size(room.center(), fit)));
+                ctx.request_repaint_after(Duration::from_millis(150));
+            }
+        }
         // Full resolution only when it can really be seen on screen.
         let have = preview.map_or(0.0, |t| t.1.max_elem());
         let full = v.zoom.is_some() && size.max_elem() * zoom > have * 1.05;
@@ -782,6 +826,10 @@ impl App {
         let info = slot.and_then(|s| s.info.as_ref());
         let mut rows: Vec<(&str, String)> = vec![(tr("File"), item.name.clone())];
         rows.push((tr("Size"), kit::bytes(item.size)));
+        if let Some(s) = info.and_then(|i| i.seconds) {
+            let s = s.round() as u64;
+            rows.push((tr("Length"), format!("{}:{:02}", s / 60, s % 60)));
+        }
         if item.kind == Kind::Raw {
             rows.push((tr("Format"), format!("RAW ({})", item.ext.to_uppercase())));
         }
@@ -802,6 +850,15 @@ impl App {
             add(tr("Shutter"), i.exposure.filter(|e| *e > 0.0).map(exposure));
             add("ISO", i.iso.map(|i| format!("{i:.0}")));
             add(tr("Focal length"), i.focal.map(|f| format!("{f:.0} mm")));
+            add(tr("Place"), i.place.map(|[a, b]| format!("{a:.4}, {b:.4}")));
+        }
+        if let Some(s) = crate::settings::known(item) {
+            if !s.words.is_empty() {
+                rows.push((tr("Keywords"), s.words.join(", ")));
+            }
+            if !s.caption.is_empty() {
+                rows.push((tr("Description"), s.caption.replace('\n', " ")));
+            }
         }
         let hist = slot.and_then(|s| s.hist.as_ref());
         let lines = rows.len() as f32 * 22.0 + 18.0;

@@ -690,7 +690,7 @@ pub fn object(px: &Pixels, file: u16, p: [f32; 2], edge: f32) -> Option<Stroke> 
             cut = Pixels { size, px: rows.flat_map(|r| &r[from[0]..from[0] + size[0]]).copied().collect() };
             &cut
         };
-        let o = mac::object_at(look, inside)?;
+        let o = mac::object_at(look, Some(inside))?;
         // What fills the whole cutout is a part of something larger.
         if o.on.iter().filter(|v| **v).count() * 10 > o.on.len() * 7 {
             return None;
@@ -1554,7 +1554,7 @@ mod tests {
         let t = std::time::Instant::now();
         let whole = crate::scan::make_item(copy, 1, 1, 1, 1, false).unwrap();
         let look = crate::edit::Look { spots: std::sync::Arc::new(vec![other.clone()]), ..Default::default() };
-        println!("{:?} in {:.0?}", crate::editor::export(&whole, &look), t.elapsed());
+        println!("{:?} in {:.0?}", crate::export::export(&whole, &look, &Default::default()), t.elapsed());
         save("variant", &[Spot { variant: other.another(), ..other }]);
         let mut moved = vec![Spot::best(s)];
         relocate(&mut moved, 0, [0.0, 0.22], false);

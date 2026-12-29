@@ -6,6 +6,7 @@ mod browser;
 mod color;
 mod compare;
 mod decode;
+mod detail;
 mod disk;
 mod kit;
 mod lang;
@@ -17,6 +18,10 @@ mod rating;
 mod retouch;
 mod saver;
 mod raw;
+mod native;
+mod map;
+mod news;
+mod words;
 mod scan;
 mod shot;
 mod similar;
@@ -25,14 +30,19 @@ mod actions;
 mod edit;
 mod panel;
 mod pick;
+mod presets;
+mod sky;
 mod stage;
 mod embed;
 mod settings;
 mod editor;
+mod export;
 mod finder;
+mod history;
 mod focus;
 mod import;
 mod tree;
+mod upright;
 mod viewer;
 mod xmp;
 
@@ -52,6 +62,7 @@ struct Args {
     offer: bool,
     edit: Option<String>,
     menu: bool,
+    window: Option<String>,
     strip: bool,
     tree: bool,
     zoom: Option<f32>,
@@ -84,6 +95,7 @@ fn args() -> Args {
             Some("--edit") => a.edit = Some(String::new()),
             Some("--scene") => a.edit = text(),
             Some("--menu") => a.menu = true,
+            Some("--window") => a.window = text(),
             Some("--offer") => a.offer = true,
             Some("--tree") => a.tree = true,
             Some("--photo") => a.photo = text().and_then(|v| v.parse().ok()),
@@ -130,6 +142,7 @@ fn main() -> eframe::Result {
         set.lang = l;
     }
     lang::set(set.lang);
+    decode::LEARNED.store(set.learned, std::sync::atomic::Ordering::Relaxed);
     if a.list {
         set.grid = false;
     }
@@ -216,6 +229,7 @@ fn main() -> eframe::Result {
             if let Some(n) = a.least {
                 app.stars = rating::Stars::AtLeast(n);
             }
+            app.demo_window = a.window;
             app.demo_edit = a.edit;
             app.demo_menu = a.menu;
             app.demo = a.photo.map(|i| (i, a.strip, a.zoom));

@@ -5,6 +5,7 @@ use crate::app::{App, Sort};
 use crate::kit::{self, TEXT};
 use crate::pick::{Gone, Step, rename_set};
 use crate::rating::{Flag, Mark, Stars};
+use crate::decode::Kind;
 use crate::edit::Look;
 use crate::scan::{self, Item};
 use crate::settings::{self, Change};
@@ -23,7 +24,7 @@ pub enum Outcome {
     Trashed(Cleared),
     /// Files returned from the Trash, their flags and how many could not be returned.
     Restored(Vec<Gone>, Vec<(PathBuf, Flag)>, usize),
-    Saved(PathBuf),
+    Exported(crate::export::Report),
     Cards(Vec<PathBuf>),
     Grouped(u64, std::collections::HashMap<u64, crate::similar::Place>),
     /// Estimated sharpness of a photo.
@@ -33,6 +34,8 @@ pub enum Outcome {
     Surveyed(PathBuf, Result<crate::import::Survey, String>),
     Imported(Result<crate::import::Report, String>),
     Said(String),
+    /// Edits made for several photos at once.
+    Looks(Vec<(Arc<Item>, Look)>, String),
 }
 
 /// How deleting ended.
@@ -73,6 +76,10 @@ pub enum Act {
     /// Copies and pastes edits between photos.
     CopyLook,
     PasteLook,
+    Export,
+    Words,
+    Wear(Arc<crate::presets::Preset>),
+    AutoLight,
     /// Keeps zoom between photos.
     Hold,
     /// Photos side by side.
@@ -175,6 +182,7 @@ pub fn rename_file(item: &Item, name: &str) -> Result<Item, String> {
     std::fs::rename(&item.path, &to).map_err(|_| tr("The photo couldn't be renamed.").to_owned())?;
     let made = scan::make_item(to, item.size, item.created, item.modified, item.added, item.remote);
     let mut new = made.ok_or(tr("The photo couldn't be renamed."))?;
+    crate::history::moved(&item.path, &new.path);
     // The settings file must go with the photo, otherwise it would lose its edits.
     if let Some((from, to)) = side {
         let _ = std::fs::rename(from, &to);
@@ -189,7 +197,7 @@ fn belongings(i: &Item) -> Vec<PathBuf> {
     let side = i.path.with_extension("xmp");
     if let Some(s) = &i.side {
         all.push(s.path.clone());
-    } else if i.kind == crate::decode::Kind::Raw && !crate::embed::holds(&i.ext) && side.symlink_metadata().is_ok() {
+    } else if i.kind == Kind::Raw && !crate::embed::holds(&i.ext) && side.symlink_metadata().is_ok() {
         // The settings may have appeared only after the folder was read. A DNG has them inside,
         // so an .xmp next to it belongs to another RAW with the same name.
         all.push(side);
@@ -263,15 +271,32 @@ pub fn pasted(from: &Look, onto: &Look, raw: bool) -> Look {
     l
 }
 
+/// Looks that go on any number of photos right from the menu.
+fn quick_looks(ui: &mut egui::Ui, a: &mut Option<Act>) {
+    row(ui, a, tr("Adjust light automatically"), "", Act::AutoLight);
+    ui.menu_button(tr("Presets"), |ui| {
+        let ctx = ui.ctx().clone();
+        let all = crate::presets::all(move || ctx.request_repaint());
+        if all.is_empty() {
+            ui.label(tr("Presets are saved while editing, in the Looks tab"));
+        }
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            for p in all.iter() {
+                row(ui, a, &p.name, "", Act::Wear(p.clone()));
+            }
+        });
+    });
+}
+
 impl App {
     pub fn paste_look(&mut self, items: &[Arc<Item>]) {
         let Some(from) = self.copied.clone() else {
             self.say(tr("First copy the edits from another photo (⇧⌘C)"));
             return;
         };
-        for item in items {
+        for item in items.iter().filter(|i| i.kind != Kind::Video) {
             let now = settings::of(item).look.clone();
-            let new = pasted(&from, &now, item.kind == crate::decode::Kind::Raw);
+            let new = pasted(&from, &now, item.kind == Kind::Raw);
             if new != now {
                 self.keep_look(item, new, None, [0, 0], false);
             }
@@ -290,7 +315,7 @@ impl App {
 
     /// Is a window open that has the keys for itself?
     pub fn asking(&self) -> bool {
-        self.renaming.is_some() || self.doomed.is_some() || self.clearing.is_some() || self.help || self.form.is_some() || self.imported.is_some()
+        self.renaming.is_some() || self.doomed.is_some() || self.clearing.is_some() || self.help || self.form.is_some() || self.imported.is_some() || self.export_ask.is_some() || self.wording.is_some()
     }
 
     /// Short message at the bottom of the window.
@@ -310,13 +335,13 @@ impl App {
         while let Ok(o) = self.outcomes.1.try_recv() {
             match o {
                 Outcome::Said(s) => self.say(s),
-                Outcome::Saved(p) => {
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.say(trf("Saved as {}", &[&name]));
-                    if p.parent() == Some(self.folder.as_path()) || self.deep {
-                        self.rescan();
+                Outcome::Looks(list, text) => {
+                    for (item, look) in list {
+                        self.keep_look(&item, look, None, [0, 0], false);
                     }
+                    self.say(text);
                 }
+                Outcome::Exported(r) => self.exported(r),
                 Outcome::Grouped(folder, g) => self.grouped(folder, g),
                 Outcome::Measured(id, s) => self.measured(id, s),
                 Outcome::Marked(key, px) => self.marked_done(key, px),
@@ -404,6 +429,9 @@ impl App {
             self.ratings.set_flag(&new.path, f);
             self.ratings.set_flag(&old.path, Flag::None);
         }
+        if old.id != new.id && let Some(t) = self.texts.remove(&old.id) {
+            self.texts.insert(new.id, t);
+        }
         if let Some(p) = self.prints.remove(&old.id) {
             self.prints.insert(new.id, p);
         }
@@ -430,12 +458,16 @@ impl App {
 
     /// Saves the edits with the photo; `tex` is the finished picture from the editor.
     pub fn keep_look(&mut self, item: &Arc<Item>, look: Look, tex: Option<egui::TextureHandle>, size: [u32; 2], sharp: bool) {
-        let age = settings::expect(item, look.clone());
+        self.keep_change(item, Change { look: Some(look), ..Change::default() }, tex, size, sharp);
+    }
+
+    pub fn keep_change(&mut self, item: &Arc<Item>, change: Change, tex: Option<egui::TextureHandle>, size: [u32; 2], sharp: bool) {
+        let age = settings::expect(item, &change);
         self.thumbs.renew(item.id, age);
         self.loader.put(item, tex, size, sharp, age);
         let stars = Some(self.ratings.get(item)).filter(|s| *s > 0);
         if !self.keep_settings {
-            self.saver.send(item, Change { look: Some(look), stars, age, ..Change::default() });
+            self.saver.send(item, Change { stars, age, ..change });
         }
     }
 
@@ -492,8 +524,12 @@ impl App {
                 ui.close();
             }
             flag_rows(ui, a);
+            row(ui, a, tr("Keywords and description…"), "W", Act::Words);
             ui.separator();
             ui.add_enabled_ui(self.copied.is_some(), |ui| row(ui, a, tr("Paste edits"), "⇧⌘V", Act::PasteLook));
+            quick_looks(ui, a);
+            ui.separator();
+            row(ui, a, tr("Export…"), "⇧⌘E", Act::Export);
             row(ui, a, tr("Copy"), "⌘C", Act::Copy);
             row(ui, a, tr("Compare side by side"), "C", Act::Compare);
             ui.separator();
@@ -542,6 +578,7 @@ impl App {
             ui.close();
         }
         flag_rows(ui, a);
+        row(ui, a, tr("Keywords and description…"), "W", Act::Words);
         row(ui, a, tr("Compare side by side"), "C", Act::Compare);
         ui.separator();
         row(ui, a, tr("Edit…"), "E", Act::Edit(First::None));
@@ -555,7 +592,9 @@ impl App {
         ui.separator();
         row(ui, a, tr("Copy edits"), "⇧⌘C", Act::CopyLook);
         ui.add_enabled_ui(self.copied.is_some(), |ui| row(ui, a, tr("Paste edits"), "⇧⌘V", Act::PasteLook));
+        quick_looks(ui, a);
         ui.separator();
+        row(ui, a, tr("Export…"), "⇧⌘E", Act::Export);
         row(ui, a, tr("Copy"), "⌘C", Act::Copy);
         row(ui, a, tr("Rename…"), "", Act::Rename);
         ui.menu_button(tr("Open in…"), |ui| {
@@ -594,6 +633,9 @@ impl App {
             if i.consume_key(both, Key::C) {
                 return Some(Act::CopyLook);
             }
+            if i.consume_key(both, Key::E) {
+                return Some(Act::Export);
+            }
             if i.consume_key(both, Key::V) {
                 return Some(Act::PasteLook);
             }
@@ -602,6 +644,9 @@ impl App {
             }
             if i.consume_key(Modifiers::COMMAND, Key::Z) {
                 return Some(Act::Undo);
+            }
+            if i.consume_key(Modifiers::NONE, Key::W) {
+                return Some(Act::Words);
             }
             if i.consume_key(Modifiers::NONE, Key::C) {
                 return Some(Act::Compare);
@@ -654,6 +699,7 @@ impl App {
                     (true, n) => trf("Copied: {}", &[&lang::count(n, "photo|photos")]),
                 });
             }
+            (Act::Edit(_), _) if item.kind == Kind::Video => self.say(tr("Videos can only be played here, not edited")),
             (Act::Rename, _) => {
                 let text = item.name.rsplit_once('.').map_or("", |x| x.0).to_owned();
                 let several = many.len() > 1;
@@ -669,6 +715,31 @@ impl App {
                 self.copy_look(&look);
             }
             (Act::PasteLook, _) => self.paste_look(&many),
+            (Act::Wear(p), _) => {
+                for i in many.iter().filter(|i| i.kind != Kind::Video) {
+                    let now = settings::of(i).look.clone();
+                    let new = p.onto(&now, i.kind == Kind::Raw);
+                    if new != now {
+                        self.keep_look(i, new, None, [0, 0], false);
+                    }
+                }
+                self.say(trf("Preset {} applied", &[&p.name]));
+            }
+            (Act::Words, _) => self.ask_words(many),
+            (Act::Export, _) => self.ask_export(many, None),
+            (Act::AutoLight, _) => {
+                self.say(tr("Adjusting light…"));
+                self.in_background(ctx, move || {
+                    let photos: Vec<_> = many.into_iter().filter(|i| i.kind != Kind::Video).collect();
+                    let made = crate::kit::spread(&photos, |i| {
+                        let old = settings::of(i).look.clone();
+                        Some((i.clone(), crate::editor::auto_look(i, &old)?)).filter(|(_, l)| *l != old)
+                    });
+                    let list: Vec<_> = made.into_iter().flatten().collect();
+                    let text = trf("Light adjusted: {}", &[&lang::count(list.len(), "photo|photos")]);
+                    Outcome::Looks(list, text)
+                });
+            }
             (Act::Wallpaper, _) => {
                 let ok = crate::mac::set_wallpaper(&item.path);
                 self.say(if ok { tr("The photo is now your desktop picture") } else { tr("macOS didn't accept this photo as a desktop picture") });
@@ -814,6 +885,8 @@ impl App {
         }
         self.help_window(ctx);
         self.import_windows(ctx);
+        self.export_windows(ctx);
+        self.words_window(ctx);
         if let Some(items) = self.clearing.take() {
             let (mut go, mut stop) = (false, false);
             let modal = egui::Modal::new(egui::Id::unique("clear")).show(ctx, |ui| {
@@ -904,13 +977,13 @@ const BROWSING: [(&str, &str); 10] = [
     ("⇧ + ← → ↑ ↓", mark("Extend the selection")),
     ("Enter", mark("Open")),
     ("⌘ + −", mark("Thumbnail size")),
-    ("⌘F", mark("Search by name")),
+    ("⌘F", mark("Search")),
     ("⌘↑", mark("Up one folder")),
     ("⌘I", mark("Import from a card")),
     ("Tab", mark("Between folders and photos")),
     ("Esc", mark("Cancel the selection")),
 ];
-const BOTH: [(&str, &str); 11] = [
+const BOTH: [(&str, &str); 13] = [
     ("0 – 5", mark("Rating")),
     ("6 – 9", mark("Color label")),
     ("P", mark("Keep")),
@@ -920,6 +993,8 @@ const BOTH: [(&str, &str); 11] = [
     ("⌘Z", mark("Undo")),
     ("⌘⌫", mark("Move to Trash")),
     ("E", mark("Edit")),
+    ("W", mark("Keywords and description")),
+    ("⇧⌘E", mark("Export")),
     ("⇧⌘C, ⇧⌘V", mark("Copy and paste edits")),
     ("⌘C", mark("Copy")),
 ];
@@ -1107,28 +1182,5 @@ mod tests {
         let l = pasted(&portable(&from), &onto, false);
         assert_eq!((l.exposure, l.contrast, l.white, l.shape), (1.0, 0.0, None, onto.shape));
         assert_eq!(pasted(&portable(&from), &onto, true).white, from.white);
-    }
-
-    #[test]
-    fn edited_copy_is_saved_beside() {
-        let dir = std::env::temp_dir().join(format!("blesk-copy-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/Landscape 04.jpg");
-        let to = dir.join("Photo.jpg");
-        std::fs::copy(&src, &to).unwrap();
-        let size = std::fs::metadata(&to).unwrap().len();
-        let item = scan::make_item(to.clone(), size, 1, 1, 1, false).unwrap();
-        let mut look = Look { exposure: 0.5, ..Look::default() };
-        look.shape.orientation = 6;
-        let one = crate::editor::export(&item, &look).unwrap();
-        let two = crate::editor::export(&item, &look).unwrap();
-        assert!(one.ends_with("Photo edited.jpg") && two.ends_with("Photo edited 2.jpg"));
-        assert_eq!(std::fs::read(&to).unwrap(), std::fs::read(&src).unwrap());
-        let shape = |p: &Path| crate::mac::Source::from_path(p).unwrap().info();
-        let (a, b) = (shape(&to), shape(&one));
-        assert_eq!((b.size, b.orientation), ([a.size[1], a.size[0]], 1));
-        assert_eq!((a.taken, a.camera), (b.taken, b.camera));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "a temporary file was left behind");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

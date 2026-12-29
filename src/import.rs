@@ -174,7 +174,7 @@ pub fn survey(from: &Path) -> Result<Survey, String> {
             }
             let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
             let ext = ext.to_ascii_lowercase();
-            let photo = decode::kind_of(&ext).is_some();
+            let photo = matches!(decode::kind_of(&ext), Some(decode::Kind::Image | decode::Kind::Raw));
             let video = ALONG.contains(&ext.as_str());
             if !(photo || video || ext == "xmp") {
                 out.other += 1;
@@ -647,7 +647,7 @@ pub fn cards(volumes: &[scan::Folder]) -> Vec<PathBuf> {
     volumes.iter().map(|v| &v.path).filter(card).cloned().collect()
 }
 
-fn short(p: &Path) -> String {
+pub fn short(p: &Path) -> String {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     match home.and_then(|h| p.strip_prefix(h).ok().map(Path::to_owned)) {
         Some(rest) => format!("~/{}", rest.display()),

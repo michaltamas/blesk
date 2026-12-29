@@ -36,6 +36,17 @@ pub struct Embedded {
     pub sensor: [u32; 2],
     /// Date taken from EXIF.
     pub taken: Option<String>,
+    /// Filled in only when it was asked for, because it may lie further in the file.
+    pub more: Option<More>,
+}
+
+/// What a photo can be searched by.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct More {
+    pub camera: String,
+    pub lens: String,
+    /// Latitude and longitude in degrees.
+    pub place: Option<[f32; 2]>,
 }
 
 impl Embedded {
@@ -73,7 +84,17 @@ pub fn embedded<B: Bytes + ?Sized>(d: &B) -> Embedded {
 
 /// Only what is written in the headers, without searching the data.
 pub fn header<B: Bytes + ?Sized>(d: &B) -> Embedded {
+    read(d, false)
+}
+
+/// The header with the camera, the lens and the place.
+pub fn whole_header<B: Bytes + ?Sized>(d: &B) -> Embedded {
+    read(d, true)
+}
+
+fn read<B: Bytes + ?Sized>(d: &B, more: bool) -> Embedded {
     let mut out = Embedded::new();
+    out.more = more.then(More::default);
     let head = d.get(0, 16.min(d.size())).unwrap_or_default();
     if head.starts_with(&[0xFF, 0xD8]) {
         jpeg_previews(d, 0, &mut out);
@@ -85,9 +106,11 @@ pub fn header<B: Bytes + ?Sized>(d: &B) -> Embedded {
             add(d, off as usize, len as usize, &mut out);
             // Orientation and date are carried only by the embedded JPEG.
             let mut inner = Embedded::new();
+            inner.more = out.more.take();
             jpeg_previews(d, off as usize, &mut inner);
             out.orientation = inner.orientation;
             out.taken = inner.taken;
+            out.more = inner.more;
             // The image dimensions are in a short list right after the preview.
             out.sensor = be32(d, 92).and_then(|at| raf_size(d, at as usize)).unwrap_or_default();
         }
@@ -264,6 +287,45 @@ impl<'a, B: Bytes + ?Sized> Reader<'a, B> {
             .map(|i| if size == 2 { self.u16(at + i * 2).map(u32::from) } else { self.u32(at + i * 4) })
             .collect()
     }
+    /// A short text of one entry.
+    fn text(&self, entry: usize) -> Option<String> {
+        let n = (self.u32(entry + 4)? as usize).min(120);
+        if self.u16(entry + 2)? != 2 {
+            return None;
+        }
+        let at = if n <= 4 { entry + 8 } else { self.u32(entry + 8)? as usize };
+        let b = self.d.get(self.base.checked_add(at)?, n)?;
+        let b = b.split(|c| *c == 0).next()?;
+        let t = String::from_utf8_lossy(b).trim().to_owned();
+        // Some cameras fill an unknown lens with dashes.
+        t.chars().any(char::is_alphanumeric).then_some(t)
+    }
+
+    /// Degrees from the GPS block: the letter is in entry `side`, three fractions in entry `side + 1`.
+    fn gps(&self, ifd: usize) -> Option<[f32; 2]> {
+        let mut found = [None, None];
+        let mut minus = [false; 2];
+        for i in 0..self.u16(ifd)?.min(60) as usize {
+            let e = ifd + 2 + i * 12;
+            match self.u16(e)? {
+                t @ (1 | 3) => minus[t as usize / 2] = matches!(self.text(e).as_deref(), Some("S" | "W")),
+                t @ (2 | 4) if self.u32(e + 4)? == 3 => {
+                    let at = self.u32(e + 8)? as usize;
+                    let part = |n: usize| {
+                        let (a, b) = (self.u32(at + n * 8)?, self.u32(at + n * 8 + 4)?);
+                        (b > 0).then(|| a as f64 / b as f64)
+                    };
+                    found[t as usize / 2 - 1] = Some(part(0)? + part(1)? / 60.0 + part(2).unwrap_or(0.0) / 3600.0);
+                }
+                _ => {}
+            }
+        }
+        let [Some(lat), Some(lon)] = found else { return None };
+        // A camera without a signal writes zeros.
+        let ok = lat <= 90.0 && lon <= 180.0 && (lat, lon) != (0.0, 0.0);
+        ok.then(|| [if minus[0] { -lat } else { lat } as f32, if minus[1] { -lon } else { lon } as f32])
+    }
+
     /// A date in the form "2024:05:01 12:33:10".
     fn date(&self, entry: usize) -> Option<String> {
         let at = self.base.checked_add(self.u32(entry + 8)? as usize)?;
@@ -310,6 +372,16 @@ fn tiff<B: Bytes + ?Sized>(d: &B, base: usize, out: &mut Embedded) {
                 0x8769 => todo.extend(one.map(|x| x as usize)),
                 0xA002 => exif[0] = one.unwrap_or(0),
                 0xA003 => exif[1] = one.unwrap_or(0),
+                0x0110 | 0xA434 | 0x8825 => {
+                    if let Some(m) = &mut out.more {
+                        match tag {
+                            0x0110 if m.camera.is_empty() => m.camera = r.text(e).unwrap_or_default(),
+                            0xA434 if m.lens.is_empty() => m.lens = r.text(e).unwrap_or_default(),
+                            0x8825 => m.place = one.and_then(|x| r.gps(x as usize)).or(m.place),
+                            _ => {}
+                        }
+                    }
+                }
                 0x9003 => out.taken = r.date(e).or(out.taken.take()),
                 // Panasonic RW2 has a whole JPEG in a single entry.
                 0x002E => {

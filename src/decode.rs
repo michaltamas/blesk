@@ -2,11 +2,13 @@
 
 use crate::disk::{self, Reader};
 use crate::mac::{self, Info, Pixels, Raw, Source};
+use crate::native;
 use crate::raw::{self, Embedded, Jpeg};
 use crate::scan::Item;
 use crate::settings;
 use crate::thumbs::{CACHE_QUALITY, LARGE_PX};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const RAW: &[&str] = &[
     "raf", "arw", "sr2", "srf", "cr2", "cr3", "crw", "nef", "nrw", "dng", "orf", "rw2", "raw", "rwl",
@@ -24,13 +26,19 @@ const IMAGE: &[&str] = &[
 pub enum Kind {
     Image,
     Raw,
+    Video,
 }
+
+/// What macOS can play.
+pub const VIDEO: &[&str] = &["mp4", "mov", "m4v"];
 
 pub fn kind_of(ext: &str) -> Option<Kind> {
     if IMAGE.contains(&ext) {
         Some(Kind::Image)
     } else if RAW.contains(&ext) {
         Some(Kind::Raw)
+    } else if VIDEO.contains(&ext) {
+        Some(Kind::Video)
     } else {
         None
     }
@@ -41,6 +49,8 @@ pub fn kind_of(ext: &str) -> Option<Kind> {
 pub struct Meta {
     pub taken: Option<String>,
     pub size: [u32; 2],
+    /// Camera, lens and place; `None` when nobody has looked for them yet.
+    pub more: Option<Arc<raw::More>>,
 }
 
 pub struct Decoded {
@@ -119,7 +129,7 @@ fn tiny(e: &Embedded, j: Jpeg, data: &[u8]) -> Option<Decoded> {
     let (x, y) = ((w - cw) / 2, (h - ch) / 2);
     let rows = (y..y + ch).flat_map(|r| px.px[r * w + x..r * w + x + cw].iter().copied()).collect();
     let px = Pixels { size: [cw, ch], px: rows }.oriented(e.orientation);
-    let meta = Some(Meta { taken: e.taken.clone(), size: e.full() });
+    let meta = Some(Meta { taken: e.taken.clone(), size: e.full(), more: None });
     Some(Decoded { px, full: e.full(), soft: true, meta, turn: e.orientation.max(1) })
 }
 
@@ -150,6 +160,9 @@ fn same_shape([w, h]: [usize; 2], full: [u32; 2]) -> bool {
 
 /// A picture made by the system from the full data; a RAW really gets developed here.
 pub fn system(i: &Item, max_px: u32, cache: Option<&Path>, go: &dyn Fn() -> bool) -> Option<Decoded> {
+    if i.kind == Kind::Video {
+        return film(i, max_px, cache);
+    }
     let bytes = if i.remote { Some(disk::whole(i.id, &i.path, go)?) } else { None };
     let open = || match &bytes {
         Some(b) => Source::from_bytes(b, (i.kind == Kind::Raw).then_some(i.ext.as_str())),
@@ -193,8 +206,51 @@ pub fn system(i: &Item, max_px: u32, cache: Option<&Path>, go: &dyn Fn() -> bool
     Some(Decoded { px, full, soft: false, meta: None, turn })
 }
 
+/// A video stands in the list as a picture from its beginning.
+fn film(i: &Item, max_px: u32, cache: Option<&Path>) -> Option<Decoded> {
+    let Some(pic) = native::poster(&i.path, max_px) else {
+        // Only a sound, or a format macOS does not know: still something to click on.
+        let px = i.path.exists().then(native::blank)?;
+        return Some(Decoded { full: px.size.map(|n| n as u32), px, soft: false, meta: None, turn: 1 });
+    };
+    if let Some(c) = cache.filter(|_| max_px <= LARGE_PX) {
+        disk::write_safely(&thumb_file(c, i, max_px), |f| pic.save_jpeg(f, CACHE_QUALITY, 1));
+    }
+    let px = pic.pixels(None)?;
+    let full = if max_px <= LARGE_PX { px.size.map(|n| n as u32) } else { native::film(&i.path).map_or(px.size.map(|n| n as u32), |f| f.size) };
+    Some(Decoded { px, full, soft: false, meta: None, turn: 1 })
+}
+
+fn film_info(i: &Item) -> Option<Info> {
+    let f = native::film(&i.path)?;
+    let taken = f.taken.and_then(crate::kit::local_time).map(|[y, m, d, h, min]| format!("{y:04}:{m:02}:{d:02} {h:02}:{min:02}:00"));
+    Some(Info { size: f.size, orientation: 1, taken, seconds: Some(f.seconds), ..Info::default() })
+}
+
+/// Whether RAWs are developed with the learned models of macOS where there is time for it.
+pub static LEARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The best developing the system has, in display colors or in Display P3. `None` when only the usual one is there.
+pub fn finely(i: &Item, max_px: u32, p3: bool) -> Option<Pixels> {
+    if i.kind != Kind::Raw || !LEARNED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let bytes = if i.remote { Some(disk::whole(i.id, &i.path, &|| true)?) } else { None };
+    let raw = bytes.as_ref().map_or(Raw::File(&i.path), |b| Raw::Bytes(b, &i.ext));
+    let px = mac::develop_finely(raw, max_px, p3)?;
+    let info = match &bytes {
+        Some(b) => Source::from_bytes(b, Some(i.ext.as_str())),
+        None => Source::from_path(&i.path),
+    }?
+    .info();
+    same_shape(px.size, info.size).then_some(px)
+}
+
 /// The whole photo in Display P3 colors, for saving an edited copy.
 pub fn full_p3(i: &Item) -> Option<Pixels> {
+    if let Some(px) = finely(i, 40_000, true) {
+        return Some(px);
+    }
     let bytes;
     let src = if i.remote {
         bytes = disk::whole(i.id, &i.path, &|| true)?;
@@ -259,7 +315,7 @@ fn finish(e: &Embedded, j: Jpeg, max_px: u32, px: Pixels, turn: u16) -> Option<D
         px,
         full,
         soft: (long as f32) < max_px as f32 * 0.7,
-        meta: Some(Meta { taken: e.taken.clone(), size: full }),
+        meta: Some(Meta { taken: e.taken.clone(), size: full, more: None }),
         turn: turn.max(1),
     })
 }
@@ -301,7 +357,7 @@ fn stored_header(d: &[u8]) -> Option<(Embedded, Jpeg)> {
     let text = d[24..HEADER].split(|b| *b == 0).next().unwrap_or_default();
     let taken = String::from_utf8(text.to_vec()).ok().filter(|t| !t.is_empty());
     let j = Jpeg { off: HEADER, len: d.len() - HEADER, w: v(2), h: v(3) };
-    let e = Embedded { jpegs: vec![j], orientation: v(4) as u16, sensor: [v(0), v(1)], taken };
+    let e = Embedded { jpegs: vec![j], orientation: v(4) as u16, sensor: [v(0), v(1)], taken, more: None };
     Some((e, j))
 }
 
@@ -309,6 +365,9 @@ fn stored_header(d: &[u8]) -> Option<(Embedded, Jpeg)> {
 
 /// Shot details for the info panel.
 pub fn info(i: &Item, go: &dyn Fn() -> bool) -> Option<Info> {
+    if i.kind == Kind::Video {
+        return film_info(i);
+    }
     if i.remote {
         if let Some(x) = part_info(i) {
             return Some(x);
@@ -344,14 +403,21 @@ pub fn focus(i: &Item) -> Vec<crate::focus::Spot> {
 
 /// Capture date and dimensions; the start of the file is enough for them.
 pub fn meta(i: &Item) -> Option<Meta> {
+    if i.kind == Kind::Video {
+        let x = film_info(i).unwrap_or_default();
+        return Some(Meta { taken: x.taken, size: x.size, more: Some(Arc::default()) });
+    }
     let r = Reader::open(&i.path, disk::HEAD_META)?;
     if has_header(i) {
-        let e = raw::header(&r);
+        let e = raw::whole_header(&r);
         if e.sensor[0] > 0 {
-            return Some(Meta { size: e.full(), taken: e.taken });
+            return Some(Meta { size: e.full(), more: e.more.map(Arc::new), taken: e.taken });
         }
     }
-    let from = |x: Info| (x.size[0] > 0).then_some(Meta { taken: x.taken, size: x.size });
+    let from = |x: Info| {
+        let more = raw::More { camera: x.camera.unwrap_or_default(), lens: x.lens.unwrap_or_default(), place: x.place };
+        (x.size[0] > 0).then(|| Meta { taken: x.taken, size: x.size, more: Some(Arc::new(more)) })
+    };
     if i.remote && i.kind == Kind::Image {
         use raw::Bytes;
         let part = r.take(0, disk::HEAD.min(r.size()))?;
@@ -361,7 +427,7 @@ pub fn meta(i: &Item) -> Option<Meta> {
     }
     if i.remote {
         // The whole file is never downloaded from the network just for two numbers.
-        return Some(Meta::default());
+        return Some(Meta { more: Some(Arc::default()), ..Meta::default() });
     }
     from(info(i, &|| true)?)
 }
@@ -453,6 +519,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let i = crate::scan::make_item("/x/a.arw".into(), 1, 2, 3, 4, true).unwrap();
         let e = Embedded {
+            more: None,
             jpegs: vec![],
             orientation: 6,
             sensor: [7952, 5304],

@@ -46,6 +46,9 @@ impl Saver {
                     c.look = change.look.or(c.look.take());
                     c.stars = change.stars.or(c.stars);
                     c.label = change.label.or(c.label);
+                    c.versions = change.versions.or(c.versions.take());
+                    c.words = change.words.or(c.words.take());
+                    c.caption = change.caption.or(c.caption.take());
                 }
                 None => q.jobs.push((item.clone(), change)),
             }

@@ -129,7 +129,8 @@ pub enum Icon {
     TurnRight,
     FlipSide,
     FlipUp,
-    Globe,
+    Gear,
+    Pin,
 }
 
 pub fn paint_icon(p: &Painter, r: Rect, icon: Icon, c: Color32) {
@@ -175,10 +176,21 @@ pub fn paint_icon(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             line(vec![at(0.0, -0.5), at(0.0, 3.8)]);
             p.circle_filled(at(0.0, -3.2), 1.1, c);
         }
-        Icon::Globe => {
-            p.circle_stroke(o, 7.0, st);
-            p.add(egui::epaint::EllipseShape::stroke(o, vec2(3.0, 7.0), st));
-            line(vec![at(-7.0, 0.0), at(7.0, 0.0)]);
+        Icon::Pin => {
+            let arc = (0..=20).map(|i| {
+                let (s, c) = (std::f32::consts::PI * (0.85 + i as f32 * 0.065)).sin_cos();
+                at(c * 5.2, s * 5.2 - 2.0)
+            });
+            line([at(0.0, 7.5)].into_iter().chain(arc).chain([at(0.0, 7.5)]).collect());
+            p.circle_filled(at(0.0, -2.0), 1.7, c);
+        }
+        Icon::Gear => {
+            p.circle_stroke(o, 4.6, st);
+            for i in 0..8 {
+                let (s, c) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                line(vec![at(c * 5.0, s * 5.0), at(c * 7.6, s * 7.6)]);
+            }
+            p.circle_filled(o, 1.6, c);
         }
         Icon::Down => line(vec![at(-5.0, -2.5), at(0.0, 2.5), at(5.0, -2.5)]),
         Icon::Undo | Icon::Redo => {
@@ -500,6 +512,26 @@ pub fn bytes(n: u64) -> String {
     }
     let digits = usize::from(i >= 2 && v < 100.0);
     lang::decimal(format!("{v:.digits$} {}", U[i]))
+}
+
+/// Does the work for all items in a few threads; the results keep the order. Never call it from the window.
+pub fn spread<T: Sync, R: Send>(all: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    // A photo in full size takes a lot of memory, so there are not as many threads as cores.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out: Vec<std::sync::Mutex<Option<R>>> = all.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..all.len().min(3) {
+            s.spawn(|| loop {
+                let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(i) = all.get(n) else { return };
+                let made = f(i);
+                if let Ok(mut o) = out[n].lock() {
+                    *o = Some(made);
+                }
+            });
+        }
+    });
+    out.into_iter().filter_map(|o| o.into_inner().ok().flatten()).collect()
 }
 
 /// Local date and time from unix seconds.

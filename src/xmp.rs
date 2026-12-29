@@ -8,6 +8,9 @@ pub const CRS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
 pub const XAP: &str = "http://ns.adobe.com/xap/1.0/";
 pub const TIFF: &str = "http://ns.adobe.com/tiff/1.0/";
 pub const PHOTOSHOP: &str = "http://ns.adobe.com/photoshop/1.0/";
+pub const DC: &str = "http://purl.org/dc/elements/1.1/";
+/// Values only Blesk knows; it is just a name, nothing is ever fetched from there.
+pub const BLESK: &str = "https://github.com/michaltamas/blesk/ns/1.0/";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kid {
@@ -389,6 +392,49 @@ impl Doc {
         }
     }
 
+    /// The start of names in the group, for example "dc:"; the group is added when the document does not have it.
+    fn group(&mut self, ns: &str) -> String {
+        if self.full(ns, "").is_none() {
+            self.set(ns, "_", "");
+            self.remove(ns, "_");
+        }
+        self.full(ns, "").unwrap_or_default()
+    }
+
+    /// Writes a list of texts; an empty one is removed. `kind` is Seq, Bag or Alt (the same text in languages).
+    pub fn set_list(&mut self, ns: &str, name: &str, kind: &str, items: &[String]) {
+        if items.is_empty() {
+            return self.remove(ns, name);
+        }
+        let (own, r) = (self.group(ns), self.group(RDF));
+        let li = items.iter().map(|t| {
+            let li = Node::new(format!("{r}li")).saying(t);
+            if kind == "Alt" { li.with("xml:lang", "x-default") } else { li }
+        });
+        let list = Node::new(format!("{r}{kind}")).holding(li);
+        self.set_node(Node::new(format!("{own}{name}")).holding([list]));
+    }
+
+    /// Takes over values of one group from another document, except those whose name `skip` refuses.
+    pub fn overlay(&mut self, other: &Doc, ns: &str, skip: impl Fn(&str) -> bool) {
+        let Some(from) = other.full(ns, "") else { return };
+        let own = self.group(ns);
+        for d in other.descriptions() {
+            for (k, v) in &d.attrs {
+                if let Some(name) = k.strip_prefix(&from).filter(|n| !skip(n)) {
+                    self.set(ns, name, &unescape(v));
+                }
+            }
+            for n in d.nodes() {
+                let Some(name) = n.name.strip_prefix(&from).filter(|n| !skip(n)) else { continue };
+                match n.text().filter(|t| !t.is_empty()) {
+                    Some(t) => self.set(ns, name, &t),
+                    None => self.set_node(Node { name: format!("{own}{name}"), ..n.clone() }),
+                }
+            }
+        }
+    }
+
     /// Deletes all values of one group.
     pub fn clear(&mut self, ns: &str) {
         let Some(p) = self.prefix(ns).map(|p| format!("{p}:")) else { return };
@@ -471,6 +517,8 @@ impl Doc {
                 CRS => "crs",
                 XAP => "xmp",
                 TIFF => "tiff",
+                DC => "dc",
+                BLESK => "blesk",
                 _ => "photoshop",
             };
             // The prefix may be taken by another namespace.

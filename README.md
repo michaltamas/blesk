@@ -11,10 +11,15 @@ A fast photo browser for macOS, RAW files included. *Blesk* is Slovak for "light
 - **RAW + JPG as one photo.** Files with the same name are shown, rated, renamed and deleted together. Can be turned off.
 - **Quick culling.** `P` keeps, `X` rejects, `1`–`5` give stars and `6`–`9` color labels that Lightroom reads too. Rejected photos can be cleared away at once.
 - **Import from a card.** Copies photos and videos into folders by date, at the same time to a second disk as a backup. Every copy is read back and compared with the original. Nothing is overwritten and the card is never changed.
+- **Finding photos.** The search looks through names, keywords, descriptions, cameras and lenses. `W` writes keywords and a description to one or more photos, other programs read them too.
+- **Map.** Pins where the photos were taken; the list shows only those from the visible part.
+- **Videos.** MP4, MOV and M4V stand among the photos and play in place.
 - **Similar shots and comparison.** Bursts and repeated shots are joined together, `C` shows up to four of them side by side with a common zoom. Off by default, so it costs nothing until you turn it on.
 - **Removing and moving things.** Paint over a thing or click it and Blesk fills the place from its surroundings, on your Mac and without any cloud. A thing can also be moved elsewhere or duplicated. Selecting by a click needs macOS 14. For larger things you can download a better fill (217 MB, once), the [LaMa](https://github.com/advimman/lama) model that then runs without the internet.
 - **Focus point.** `F` shows where the camera focused (Sony, Canon, Nikon, Fujifilm RAF) together with the sharp places.
-- **Editing that can always be taken back.** Light, color, curves, crop, layers with masks and retouching. A click makes a layer only for a person or a thing (macOS 14). The picture itself is never rewritten, only its settings are saved: for RAW files to an XMP file next to the photo, for JPG, TIFF, DNG and PNG into the metadata of the file.
+- **Editing that can always be taken back.** Light, color, curves, crop, sharpening, noise reduction, film grain, layers with masks and retouching. `A` adjusts the light automatically, one click straightens leaning buildings. Blesk makes a layer for the sky, the subject, the background, or for a person or a thing you click (macOS 14). The picture itself is never rewritten, only its settings are saved: for RAW files to an XMP file next to the photo, for JPG, TIFF, DNG and PNG into the metadata of the file.
+- **Presets, versions and history.** Save a look and put it on other photos, Lightroom presets work too. One photo can have several versions, and every earlier state can be returned to.
+- **Export.** One or many photos at once to JPEG, HEIC, PNG or TIFF, with a chosen size, quality, folder and watermark. The place where a photo was taken can be left out.
 - **Undo.** `⌘Z` takes back ratings, marks, renaming and moving to the Trash.
 - **Network disks.** Reads as little as possible and remembers what it has seen.
 - **Languages.** English, Slovak, Czech and German.
@@ -56,12 +61,15 @@ Press `?` in the app for the whole list.
 | `0`–`5` | Rating |
 | `P` / `X` / `U` | Keep / reject / clear the mark |
 | `6`–`9` | Color label |
+| `W` | Keywords and description |
 | `C` | Compare side by side |
 | `F` / `J` | Mark sharp places and the focus point / overexposure and black |
 | `⌘I` | Import from a card |
 | `⌘Z` | Undo |
 | `⌘⌫` | Move to Trash |
 | `E` | Edit |
+| `A` | Automatic light while editing |
+| `⇧⌘E` | Export |
 | `Z` | Actual size |
 | `K` | Keep zoom between photos |
 | `I` | Photo details and histogram |
@@ -69,6 +77,7 @@ Press `?` in the app for the whole list.
 
 ## Good to know
 
+- Blesk connects to the internet only in three cases: once a day it looks on GitHub whether there is a newer version (can be turned off in the settings), an open map loads its pictures from Apple, and the better fill is downloaded when you ask for it. Photos never leave your Mac.
 - A disk without Trash (some network disks) deletes permanently. Blesk always asks first, unless you tick “Don't ask again until I quit Blesk”. Such files can't be returned.
 - Keep and reject marks are stored only in Blesk, other programs don't see them.
 - Masks that Lightroom selected by AI or by color are not drawn, but they stay in the photo's settings.

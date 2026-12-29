@@ -16,7 +16,7 @@ use crate::actions::{Outcome, Rename};
 use crate::compare::{Compare, Marked};
 use crate::tree::Tree;
 use crate::viewer::Viewer;
-use crate::{decode, import, thumbs};
+use crate::{decode, export, import, thumbs};
 use eframe::egui;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -68,13 +68,15 @@ pub enum Filter {
     Undecided,
     Label(u8),
     Similar,
+    Video,
 }
 
 impl Filter {
-    pub const ALL: [(Filter, &'static str); 12] = [
+    pub const ALL: [(Filter, &'static str); 13] = [
         (Filter::All, mark("All photos")),
         (Filter::Raw, mark("RAW only")),
         (Filter::Other, mark("No RAW")),
+        (Filter::Video, mark("Videos")),
         (Filter::Kept, mark("Kept")),
         (Filter::Rejected, mark("Rejected")),
         (Filter::Undecided, mark("Undecided")),
@@ -104,10 +106,17 @@ pub struct Settings {
     pub hold: bool,
     /// Show which shots are similar.
     pub similar: bool,
+    /// Develop RAWs with the learned models of macOS when zoomed in the editor and when saving copies.
+    pub learned: bool,
+    /// Look for new versions once a day; when it was the last time and which version is not wanted.
+    pub updates: bool,
+    pub checked: i64,
+    pub skipped: String,
     pub import_to: PathBuf,
     pub import_backup: Option<PathBuf>,
     pub import_twice: bool,
     pub import_layout: import::Layout,
+    pub export: export::Recipe,
 }
 
 /// Offer to become the default app for photos.
@@ -122,11 +131,12 @@ pub enum Offer {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { grid: true, thumb: 160.0, sort: Sort::Name, desc: false, strip: 128.0, folder: None, asked: false, lang: Lang::En, pair: true, hold: false, similar: false,
+        Self { grid: true, thumb: 160.0, sort: Sort::Name, desc: false, strip: 128.0, folder: None, asked: false, lang: Lang::En, pair: true, hold: false, similar: false, learned: true, updates: true, checked: 0, skipped: String::new(),
             import_to: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Pictures"),
             import_backup: None,
             import_twice: false,
             import_layout: import::Layout::default(),
+            export: export::Recipe::default(),
         }
     }
 }
@@ -164,12 +174,17 @@ impl Settings {
                 "pair" => s.pair = v == "1",
                 "hold" => s.hold = v == "1",
                 "similar" => s.similar = v == "1",
+                "learned" => s.learned = v == "1",
+                "updates" => s.updates = v == "1",
+                "checked" => s.checked = v.parse().unwrap_or(0),
+                "skipped" => s.skipped = v.to_owned(),
                 "asked" => s.asked = v == "1",
                 "lang" => s.lang = Lang::from_code(v).unwrap_or_default(),
                 "import-to" => s.import_to = v.into(),
                 "import-backup" => s.import_backup = Some(v.into()),
                 "import-twice" => s.import_twice = v == "1",
                 "import-layout" => s.import_layout = import::Layout::from_code(v),
+                "export" => s.export = export::Recipe::from_line(v).unwrap_or_default(),
                 "folder" => s.folder = Some(v.into()),
                 _ => {}
             }
@@ -181,12 +196,14 @@ impl Settings {
         let sort = Sort::ALL.iter().find(|s| s.0 == self.sort).map_or("name", |s| s.1);
         let folder = self.folder.as_deref().and_then(Path::to_str).unwrap_or_default();
         let path = |p: &Path| p.to_str().filter(|t| !t.contains('\n')).map(str::to_owned);
-        let mut more = format!("similar={}\nimport-twice={}\nimport-layout={}\n", self.similar as u8, self.import_twice as u8, self.import_layout.code());
+        let mut more = format!("updates={}\nchecked={}\nskipped={}\n", self.updates as u8, self.checked, self.skipped);
+        more += &format!("similar={}\nlearned={}\nimport-twice={}\nimport-layout={}\n", self.similar as u8, self.learned as u8, self.import_twice as u8, self.import_layout.code());
         for (k, p) in [("import-to", Some(&self.import_to)), ("import-backup", self.import_backup.as_ref())] {
             if let Some(t) = p.and_then(|p| path(p)) {
                 more += &format!("{k}={t}\n");
             }
         }
+        more += &format!("export={}\n", self.export.line());
         format!(
             "grid={}\ndesc={}\nthumb={}\nstrip={}\nsort={sort}\nasked={}\nlang={}\npair={}\nhold={}\n{more}folder={folder}\n",
             self.grid as u8, self.desc as u8, self.thumb, self.strip, self.asked as u8, self.lang.code(), self.pair as u8, self.hold as u8
@@ -273,13 +290,12 @@ fn read_print(i: &Arc<Item>) -> Option<(u64, Arc<Print>)> {
     Some((i.id, Arc::new(Print::new(&made.ok()??.0))))
 }
 
-/// Item, stars and label.
-type Marks = (Arc<Item>, Option<u8>, Option<u8>);
+type Marks = (Arc<Item>, Arc<settings::Settings>);
 
-/// Stars and the label written with the photo.
+/// Stars, the label and keywords written with the photo.
 fn read_stars(i: &Arc<Item>) -> Option<Marks> {
     let s = settings::known(i).unwrap_or_else(|| disk::in_turn(i.remote, false, || settings::of(i)));
-    (s.stars.is_some() || s.label.is_some()).then(|| (i.clone(), s.stars, s.label))
+    (s.stars.is_some() || s.label.is_some() || !s.words.is_empty() || !s.caption.is_empty()).then(|| (i.clone(), s))
 }
 
 pub struct App {
@@ -305,6 +321,11 @@ pub struct App {
     star_reader: Option<Indexer<Marks>>,
     /// Stars from the photos changed a rating that is in the list.
     new_stars: bool,
+    new_words: bool,
+    /// Keywords and descriptions ready for searching, and words used here for the next photo.
+    pub texts: HashMap<u64, String>,
+    pub words_here: Vec<String>,
+    pub wording: Option<crate::words::Form>,
     pub saver: Saver,
     /// Tiny versions of photos for finding similar ones, and the groups found.
     pub prints: HashMap<u64, Arc<Print>>,
@@ -327,6 +348,8 @@ pub struct App {
     pub new_marks: Option<((u64, u64, Marked), Option<crate::mac::Pixels>)>,
     /// Details have already been looked up for this content of the folder.
     indexed: bool,
+    /// The same for cameras, lenses and places.
+    indexed_more: bool,
     pub ratings: Ratings,
     pub stars: Stars,
     /// The last rating could not be saved to disk.
@@ -356,7 +379,10 @@ pub struct App {
     pub help: bool,
     /// Connected memory cards.
     pub cards: Vec<PathBuf>,
+    pub map: Option<crate::map::View>,
     pub form: Option<import::Form>,
+    pub export_ask: Option<export::Ask>,
+    pub exporting: Option<export::Run>,
     pub job: Option<import::Job>,
     pub imported: Option<Result<import::Report, String>>,
     /// The press of the mouse button has already changed the selection.
@@ -389,6 +415,8 @@ pub struct App {
     pub demo_stars: bool,
     /// Check screenshot with a selection and marks.
     pub demo_pick: bool,
+    /// Opens this window right after the folder is read.
+    pub demo_window: Option<String>,
     /// Results of background work: renaming, Trash, saving a copy.
     pub outcomes: (Sender<Outcome>, Receiver<Outcome>),
     pub renaming: Option<Rename>,
@@ -442,6 +470,10 @@ impl App {
             stored_meta: Some(stored_meta),
             indexer: None,
             star_reader: None,
+            new_words: false,
+            texts: HashMap::new(),
+            words_here: Vec::new(),
+            wording: None,
             new_stars: false,
             saver: Saver::new(outcomes.0.clone(), ctx),
             prints: HashMap::new(),
@@ -459,6 +491,7 @@ impl App {
             compare_soon: None,
             new_marks: None,
             indexed: false,
+            indexed_more: false,
             ratings: Ratings::load(shot.is_none()),
             stars: Stars::Any,
             unsaved: false,
@@ -477,7 +510,10 @@ impl App {
             clearing: None,
             help: false,
             cards: Vec::new(),
+            map: None,
             form: None,
+            export_ask: None,
+            exporting: None,
             job: None,
             imported: None,
             pressed: false,
@@ -499,6 +535,7 @@ impl App {
             demo: None,
             demo_stars: false,
             demo_pick: false,
+            demo_window: None,
             outcomes,
             renaming: None,
             doomed: None,
@@ -599,7 +636,7 @@ impl App {
                         continue;
                     }
                     self.scanning = !done;
-                    (self.indexed, self.printed) = (false, false);
+                    (self.indexed, self.indexed_more, self.printed) = (false, false, false);
                     if ok && done {
                         self.thumbs.forgive();
                         self.loader.forgive();
@@ -633,6 +670,14 @@ impl App {
                         self.choose(Some(base + 4), false, false);
                         self.choose(Some(base + 6), false, true);
                     }
+                    if done && let Some(w) = self.demo_window.take() {
+                        let some: Vec<_> = self.view.iter().take(4).cloned().collect();
+                        match w.as_str() {
+                            "words" => self.ask_words(some),
+                            "map" => self.toggle_map(),
+                            _ => self.ask_export(some, None),
+                        }
+                    }
                     if done {
                         self.star_reader = Some(index(self.items.clone(), ctx.clone(), read_stars));
                         self.warm_up();
@@ -663,11 +708,13 @@ impl App {
         }
         let metas = std::mem::take(&mut self.thumbs.metas);
         self.learn(metas);
-        let ready = !self.indexed && !self.scanning && self.stored_meta.is_none();
+        let more = self.needs_more();
+        let ready = (!self.indexed || (more && !self.indexed_more)) && !self.scanning && self.stored_meta.is_none();
         if self.needs_meta() && self.indexer.is_none() && ready {
             self.indexed = true;
+            self.indexed_more |= more;
             let missing: Vec<_> =
-                self.items.iter().filter(|i| !self.meta.contains_key(&i.id)).cloned().collect();
+                self.items.iter().filter(|i| self.meta.get(&i.id).is_none_or(|m| more && m.more.is_none())).cloned().collect();
             if !missing.is_empty() {
                 self.indexer = Some(index(missing, ctx.clone(), read_meta));
             }
@@ -680,22 +727,28 @@ impl App {
                 self.regroup = true;
             }
             // The order does not change under one's hands while reading, it is sorted once at the end.
-            if ended && self.sorted_by_meta() {
+            if ended && (self.sorted_by_meta() || (self.needs_more() && self.viewer.is_none())) {
                 self.refresh();
             }
         }
         if let Some(r) = &self.star_reader {
             let (got, ended) = r.take();
-            for (i, stars, label) in got {
-                self.new_stars |= stars.is_some_and(|s| self.ratings.learn(Mark::Stars, &i, s));
-                self.new_stars |= label.is_some_and(|l| self.ratings.learn(Mark::Label, &i, l));
+            for (i, s) in got {
+                self.new_stars |= s.stars.is_some_and(|s| self.ratings.learn(Mark::Stars, &i, s));
+                self.new_stars |= s.label.is_some_and(|l| self.ratings.learn(Mark::Label, &i, l));
+                self.new_words |= crate::words::searchable(&s).is_some_and(|t| self.texts.get(&i.id) != Some(&t));
+                self.learn_words(i.id, &s);
             }
             if ended {
                 self.star_reader = None;
             }
             // The list does not change under an open photo, it is filtered again after closing.
-            if ended && std::mem::take(&mut self.new_stars) && self.viewer.is_none() && (self.by_stars() || self.by_flags()) {
-                self.refresh();
+            if ended && self.viewer.is_none() {
+                let marks = std::mem::take(&mut self.new_stars) && (self.by_stars() || self.by_flags());
+                let words = std::mem::take(&mut self.new_words) && !self.search.is_empty();
+                if marks || words {
+                    self.refresh();
+                }
             }
         }
         self.find_similar(ctx);
@@ -797,6 +850,10 @@ impl App {
 
     /// Remembers new details on disk too.
     fn learn(&mut self, mut new: Vec<(u64, Meta)>) {
+        for (id, m) in &mut new {
+            // Thumbnails bring only a part, what is already known stays.
+            m.more = m.more.take().or_else(|| self.meta.get(id)?.more.clone());
+        }
         new.retain(|(id, m)| self.meta.get(id) != Some(m));
         if !new.is_empty() && self.stored_meta.is_none() {
             disk::save_meta(&new);
@@ -809,7 +866,12 @@ impl App {
     }
 
     fn needs_meta(&self) -> bool {
-        !self.set.grid || self.sorted_by_meta() || self.set.similar
+        !self.set.grid || self.sorted_by_meta() || self.set.similar || self.needs_more()
+    }
+
+    /// Camera, lens and place are read only when someone searches by them.
+    fn needs_more(&self) -> bool {
+        !self.search.trim().is_empty() || self.map.is_some()
     }
 
     // ------------------------------------------------------------ stars
@@ -871,9 +933,11 @@ impl App {
                 Filter::Rejected => self.ratings.flag(&i.path) == Flag::Rejected,
                 Filter::Undecided => self.ratings.flag(&i.path) == Flag::None,
                 Filter::Label(n) => self.label_of(i) == n,
+                Filter::Video => i.kind == Kind::Video,
                 Filter::Similar => self.groups.contains_key(&i.id),
             })
-            .filter(|i| !behind.contains(&i.id) && hit(&i.fold) && self.stars.hit(self.stars_of(i)))
+            .filter(|i| self.map.as_ref().is_none_or(|m| m.holds(i, &self.meta)))
+            .filter(|i| !behind.contains(&i.id) && crate::words::hit(&words, i, &self.texts, &self.meta) && self.stars.hit(self.stars_of(i)))
             .cloned()
             .collect();
         order(&mut self.view, self.set.sort, self.set.desc, &self.meta, &self.ratings, self.seed);
@@ -1079,6 +1143,9 @@ impl eframe::App for App {
         if let Some(i) = self.compare_soon.take() {
             self.start_compare(&ctx, &i);
         }
+        if let Some(m) = self.map.as_mut().filter(|_| self.compare.is_some() || self.viewer.is_some()) {
+            m.hide();
+        }
         if self.compare.is_some() {
             self.show_compare(ui, screen.clamp(1024, 8000));
         } else if self.viewer.is_some() {
@@ -1087,6 +1154,12 @@ impl eframe::App for App {
             self.show_browser(ui);
         }
         self.overlays(&ctx);
+        // Checks and measurements must not depend on the internet.
+        if self.set.updates && self.shot.is_none() && self.probe.is_none() && !cfg!(test)
+            && let Some(t) = crate::news::look(self.set.checked, &ctx)
+        {
+            self.set.checked = t;
+        }
         if ctx.input(|i| !i.events.is_empty()) {
             self.scanner.in_use();
         }
@@ -1247,7 +1320,7 @@ mod tests {
         assert_eq!(sorted(Sort::Modified, false, &none), ["b2.arw", "b10.jpg", "a1.png"]);
         assert_eq!(sorted(Sort::Modified, true, &none), ["b10.jpg", "b2.arw", "a1.png"]);
         let v = items();
-        let taken = |s: &str| Meta { taken: Some(s.into()), size: [0, 0] };
+        let taken = |s: &str| Meta { taken: Some(s.into()), size: [0, 0], more: None };
         let meta = HashMap::from([
             (v[0].id, taken("2020:01:01 10:00:00")),
             (v[2].id, taken("2024:01:01 10:00:00")),
@@ -1525,10 +1598,15 @@ mod tests {
             pair: false,
             hold: true,
             similar: true,
+            learned: false,
+            updates: false,
+            checked: 77,
+            skipped: "1.2.3".into(),
             import_to: "/x = y".into(),
             import_backup: Some("/Volumes/b".into()),
             import_twice: true,
             import_layout: import::Layout::One,
+            export: export::Recipe { long: 2048, text: "© me".into(), ..Default::default() },
         };
         assert_eq!(Settings::parse(&s.text()).text(), s.text());
         assert_eq!(Settings::parse("thumb=99999\nnonsense").thumb, THUMB_MAX);

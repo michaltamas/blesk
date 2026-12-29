@@ -81,8 +81,8 @@ pub fn run(folder: &Path, nas: bool, skip: usize, count: usize) {
         if !nas {
             // The fast header read must give the same result as the system.
             all(&some, threads, |i| {
-                let want = decode::info(i, &go).map(|x| Meta { taken: x.taken, size: x.size });
-                let got = decode::meta(i);
+                let want = decode::info(i, &go).map(|x| Meta { taken: x.taken, size: x.size, more: None });
+                let got = decode::meta(i).map(|m| Meta { more: None, ..m });
                 if want != got && odd.fetch_add(1, Ordering::Relaxed) == 0 {
                     println!("  difference: {want:?} / {got:?}");
                 }

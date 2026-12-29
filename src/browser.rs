@@ -40,6 +40,7 @@ impl App {
             .size_range(150.0..=520.0)
             .frame(Frame::new().fill(PANEL).inner_margin(Margin { top: 6, ..Margin::ZERO }))
             .show(ui, |ui| self.show_tree(ui));
+        self.map_panel(ui);
         egui::CentralPanel::no_frame().frame(Frame::new().fill(BG)).show(ui, |ui| {
             if self.view.is_empty() && self.shown_folders.is_empty() {
                 self.empty(ui);
@@ -112,7 +113,7 @@ impl App {
                 self.path_bar(ui, width);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.language_button(ui);
+                self.settings_button(ui);
                 let card = !self.cards.is_empty() && self.job.is_none();
                 let color = if card { ACCENT } else { TEXT };
                 let b = ui.add_enabled(self.job.is_none(), egui::Button::new(egui::RichText::new(tr("Import…")).color(color)));
@@ -130,7 +131,7 @@ impl App {
                     self.refresh();
                 }
                 let edit = egui::TextEdit::singleline(&mut self.search)
-                    .hint_text(tr("Search by name"))
+                    .hint_text(tr("Name, keyword, camera, lens"))
                     .desired_width(f32::INFINITY)
                     .margin(Margin::symmetric(8, 5));
                 let r = ui.add(edit);
@@ -192,9 +193,19 @@ impl App {
         }
     }
 
-    fn language_button(&mut self, ui: &mut egui::Ui) {
-        let b = icon_button(ui, Icon::Globe, tr("Language"), false, true);
+    fn settings_button(&mut self, ui: &mut egui::Ui) {
+        let b = icon_button(ui, Icon::Gear, tr("Settings"), false, true);
         egui::Popup::menu(&b).show(|ui| {
+            ui.checkbox(&mut self.set.updates, tr("Tell me about new versions"))
+                .on_hover_text(tr("Once a day Blesk looks on GitHub for a newer one. It sends nothing about you and installs nothing by itself."));
+            if ui
+                .checkbox(&mut self.set.learned, tr("Finest developing of RAW"))
+                .on_hover_text(tr("More detail and less noise when zoomed in while editing and in exported photos, a bit slower. Needs macOS 27."))
+                .changed()
+            {
+                crate::decode::LEARNED.store(self.set.learned, std::sync::atomic::Ordering::Relaxed);
+            }
+            ui.separator();
             for (l, name) in Lang::ALL {
                 if ui.selectable_label(self.set.lang == l, name).clicked() {
                     self.set_language(l);
@@ -214,6 +225,9 @@ impl App {
                 if icon_button(ui, Icon::List, tr("List"), !self.set.grid, true).clicked() {
                     self.set.grid = false;
                     self.reveal = true;
+                }
+                if icon_button(ui, Icon::Pin, tr("Map of places where the photos were taken"), self.map.is_some(), true).clicked() {
+                    self.toggle_map();
                 }
             });
             ui.add_space(6.0);
@@ -346,6 +360,7 @@ impl App {
                 ui.label(egui::RichText::new(format!("{t}  ·  {}", kit::bytes(size))).size(12.0).color(ACCENT));
             }
             self.import_status(ui);
+            self.news(ui);
             if self.rejected > 0 {
                 let t = trf("Clear away rejected ({})…", &[&self.rejected]);
                 if ui.add(egui::Button::new(egui::RichText::new(t).size(12.0)).small()).clicked() {
@@ -385,6 +400,8 @@ impl App {
             tr("This folder can't be opened. Check that the app is allowed to access it.")
         } else if !self.search.is_empty() {
             tr("No photo matches your search.")
+        } else if self.map.is_some() {
+            tr("No photo from this part of the map.")
         } else if self.filter == Filter::Similar && self.comparing_shots() {
             tr("Looking for similar shots…")
         } else if self.items.is_empty() {
@@ -476,6 +493,9 @@ impl App {
                 } else {
                     let item = self.view[i - folders].clone();
                     let pic = self.paint_thumb(&p, r.shrink(5.0), &item, tier);
+                    if item.kind == Kind::Video {
+                        play_mark(&p, pic.center(), (cell / 11.0).clamp(7.0, 18.0));
+                    }
                     if item.kind == Kind::Raw && cell >= 90.0 {
                         badge(&p, pic.shrink(4.0), self.pairs.get(&item.id).map(|j| j.ext.as_str()));
                     }
@@ -915,6 +935,12 @@ pub fn scroll_target(top: f32, h: f32, content: f32, (y, step): (f32, f32), cent
 /// Dates and sizes are usually searched from the newest and the largest.
 pub fn newest_first(s: Sort) -> bool {
     !matches!(s, Sort::Name | Sort::Type | Sort::Random)
+}
+
+fn play_mark(p: &egui::Painter, o: egui::Pos2, r: f32) {
+    p.circle_filled(o, r * 1.5, Color32::from_black_alpha(140));
+    let v = vec![o + vec2(-r * 0.45, -r * 0.7), o + vec2(r * 0.8, 0.0), o + vec2(-r * 0.45, r * 0.7)];
+    p.add(egui::Shape::convex_polygon(v, TEXT, Stroke::NONE));
 }
 
 /// `with` is the extension of the other file from the same shutter press.

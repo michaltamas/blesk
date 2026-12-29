@@ -333,6 +333,12 @@ fn build(path: &Path, entries: Vec<Entry>, remote: bool) -> Listing {
             photos.push(i);
         }
     }
+    // The short clip an iPhone keeps with a Live Photo is a part of that photo.
+    if photos.iter().any(|i| i.kind == Kind::Video) {
+        let still: HashSet<String> =
+            photos.iter().filter(|i| matches!(i.ext.as_str(), "heic" | "jpg" | "jpeg")).map(|i| stem(&i.fold).to_owned()).collect();
+        photos.retain(|i| i.ext != "mov" || !still.contains(stem(&i.fold)));
+    }
     let raws: HashMap<String, Arc<Item>> = photos
         .iter()
         .filter(|i| remote && i.kind == Kind::Raw)
