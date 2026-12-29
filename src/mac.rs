@@ -1,0 +1,846 @@
+//! A thin layer over the system's image decoding (ImageIO and CoreGraphics).
+//! The system handles JPEG, HEIC, PNG, TIFF, PSD, WebP and most RAW formats, and reads a downscaled
+//! JPEG directly at the reduced scale, which is much faster than reading the whole image.
+
+use eframe::egui::Color32;
+use std::ffi::c_void;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::ptr::null;
+use std::sync::OnceLock;
+
+type Ref = *const c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
+    static kCFBooleanTrue: Ref;
+    static kCFBooleanFalse: Ref;
+    static kCFAllocatorNull: Ref;
+    fn CFRelease(cf: Ref);
+    fn CFGetTypeID(cf: Ref) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(a: Ref) -> isize;
+    fn CFArrayGetValueAtIndex(a: Ref, i: isize) -> Ref;
+    fn CFDictionaryCreate(
+        alloc: Ref,
+        keys: *const Ref,
+        values: *const Ref,
+        n: isize,
+        key_cb: *const u8,
+        value_cb: *const u8,
+    ) -> Ref;
+    fn CFDictionaryGetValue(d: Ref, key: Ref) -> Ref;
+    fn CFNumberCreate(alloc: Ref, kind: isize, value: *const c_void) -> Ref;
+    fn CFNumberGetValue(n: Ref, kind: isize, out: *mut c_void) -> u8;
+    fn CFDataCreateWithBytesNoCopy(alloc: Ref, bytes: *const u8, len: isize, free: Ref) -> Ref;
+    fn CFURLCreateFromFileSystemRepresentation(
+        alloc: Ref,
+        bytes: *const u8,
+        len: isize,
+        is_dir: u8,
+    ) -> Ref;
+    fn CFStringCreateWithBytes(alloc: Ref, b: *const u8, len: isize, enc: u32, ext: u8) -> Ref;
+    fn CFURLGetFileSystemRepresentation(url: Ref, absolute: u8, buf: *mut u8, len: isize) -> u8;
+    fn CFDictionaryCreateMutableCopy(alloc: Ref, cap: isize, d: Ref) -> Ref;
+    fn CFDictionaryRemoveValue(d: Ref, key: Ref);
+    fn CFStringGetCString(s: Ref, buf: *mut u8, len: isize, enc: u32) -> u8;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayCopyColorSpace(display: u32) -> Ref;
+    static kCGColorSpaceDisplayP3: Ref;
+    fn CGColorSpaceCreateWithName(name: Ref) -> Ref;
+    fn CGBitmapContextCreateImage(ctx: Ref) -> Ref;
+    fn CGColorSpaceCreateDeviceRGB() -> Ref;
+    fn CGColorSpaceGetModel(space: Ref) -> i32;
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        w: usize,
+        h: usize,
+        bits: usize,
+        row: usize,
+        space: Ref,
+        info: u32,
+    ) -> Ref;
+    fn CGContextDrawImage(ctx: Ref, rect: CGRect, image: Ref);
+    fn CGContextSetInterpolationQuality(ctx: Ref, q: i32);
+    fn CGImageGetWidth(image: Ref) -> usize;
+    fn CGImageGetHeight(image: Ref) -> usize;
+    fn CGImageGetAlphaInfo(image: Ref) -> u32;
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {
+    static kCGImageSourceThumbnailMaxPixelSize: Ref;
+    static kCGImageSourceCreateThumbnailFromImageAlways: Ref;
+    static kCGImageSourceCreateThumbnailWithTransform: Ref;
+    static kCGImageSourceShouldCache: Ref;
+    static kCGImagePropertyPixelWidth: Ref;
+    static kCGImagePropertyPixelHeight: Ref;
+    static kCGImagePropertyOrientation: Ref;
+    static kCGImagePropertyExifDictionary: Ref;
+    static kCGImagePropertyTIFFDictionary: Ref;
+    static kCGImagePropertyExifFNumber: Ref;
+    static kCGImagePropertyExifExposureTime: Ref;
+    static kCGImagePropertyExifISOSpeedRatings: Ref;
+    static kCGImagePropertyExifFocalLength: Ref;
+    static kCGImagePropertyExifLensModel: Ref;
+    static kCGImagePropertyExifDateTimeOriginal: Ref;
+    static kCGImagePropertyTIFFModel: Ref;
+    static kCGImagePropertyTIFFOrientation: Ref;
+    static kCGImagePropertyGPSDictionary: Ref;
+    static kCGImagePropertyExifPixelXDimension: Ref;
+    static kCGImagePropertyExifPixelYDimension: Ref;
+    static kCGImageDestinationLossyCompressionQuality: Ref;
+    static kCGImageSourceTypeIdentifierHint: Ref;
+    fn CGImageSourceCreateWithURL(url: Ref, opts: Ref) -> Ref;
+    fn CGImageSourceCreateWithData(data: Ref, opts: Ref) -> Ref;
+    fn CGImageSourceCreateThumbnailAtIndex(src: Ref, i: usize, opts: Ref) -> Ref;
+    fn CGImageSourceCopyPropertiesAtIndex(src: Ref, i: usize, opts: Ref) -> Ref;
+    fn CGImageDestinationCreateWithURL(url: Ref, kind: Ref, count: usize, opts: Ref) -> Ref;
+    fn CGImageDestinationAddImage(dst: Ref, image: Ref, props: Ref);
+    fn CGImageDestinationFinalize(dst: Ref) -> bool;
+}
+
+const UTF8: u32 = 0x0800_0100;
+const INT32: isize = 3;
+const FLOAT64: isize = 13;
+
+/// An owned CoreFoundation object; releases itself.
+struct Owned(Ref);
+
+impl Owned {
+    fn new(r: Ref) -> Option<Self> {
+        // Not `then_some`: it would create and release the object even for null, which crashes the program.
+        if r.is_null() { None } else { Some(Self(r)) }
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: the constructor lets in only non-null objects that we own.
+        unsafe { CFRelease(self.0) }
+    }
+}
+
+// SAFETY: CGImage and CFData are immutable and their reference count is atomic.
+unsafe impl Send for Owned {}
+
+/// The display's color space: pixels are converted into it, the window does not adjust them further.
+struct Space(Ref);
+// SAFETY: CGColorSpace is immutable and safe across threads.
+unsafe impl Send for Space {}
+unsafe impl Sync for Space {}
+
+fn display_space() -> Ref {
+    static SPACE: OnceLock<Space> = OnceLock::new();
+    SPACE
+        .get_or_init(|| unsafe {
+            let s = CGDisplayCopyColorSpace(CGMainDisplayID());
+            // Model 1 = RGB; any other would not be suitable for drawing.
+            if !s.is_null() && CGColorSpaceGetModel(s) == 1 {
+                Space(s)
+            } else {
+                Space(CGColorSpaceCreateDeviceRGB())
+            }
+        })
+        .0
+}
+
+fn dict(pairs: &[(Ref, Ref)]) -> Option<Owned> {
+    let keys: Vec<Ref> = pairs.iter().map(|p| p.0).collect();
+    let vals: Vec<Ref> = pairs.iter().map(|p| p.1).collect();
+    unsafe {
+        Owned::new(CFDictionaryCreate(
+            null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            pairs.len() as isize,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        ))
+    }
+}
+
+fn url(path: &Path) -> Option<Owned> {
+    let b = path.as_os_str().as_bytes();
+    unsafe {
+        Owned::new(CFURLCreateFromFileSystemRepresentation(
+            null(),
+            b.as_ptr(),
+            b.len() as isize,
+            0,
+        ))
+    }
+}
+
+#[link(name = "CoreServices", kind = "framework")]
+unsafe extern "C" {
+    static kUTTagClassFilenameExtension: Ref;
+    fn UTTypeCreatePreferredIdentifierForTag(class: Ref, tag: Ref, conforms: Ref) -> Ref;
+    fn LSCopyDefaultRoleHandlerForContentType(kind: Ref, role: u32) -> Ref;
+    fn LSCopyApplicationURLsForURL(url: Ref, role: u32) -> Ref;
+    fn LSSetDefaultRoleHandlerForContentType(kind: Ref, role: u32, bundle: Ref) -> i32;
+}
+
+const ALL_ROLES: u32 = u32::MAX;
+
+fn cf_string(s: &str) -> Option<Owned> {
+    unsafe { Owned::new(CFStringCreateWithBytes(null(), s.as_ptr(), s.len() as isize, UTF8, 0)) }
+}
+
+fn plain(s: &Owned) -> Option<String> {
+    let mut buf = [0u8; 512];
+    // SAFETY: `s` is a valid CFString, the length matches the array.
+    if unsafe { CFStringGetCString(s.0, buf.as_mut_ptr(), buf.len() as isize, UTF8) } == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|b| *b == 0)?;
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+pub fn type_name(ext: &str) -> Option<String> {
+    plain(&type_of(ext)?)
+}
+
+/// Which application opens the given file type.
+pub fn opener(kind: &str) -> Option<String> {
+    let k = cf_string(kind)?;
+    plain(&unsafe { Owned::new(LSCopyDefaultRoleHandlerForContentType(k.0, ALL_ROLES)) }?)
+}
+
+pub fn set_opener(kind: &str, bundle: &str) -> bool {
+    let (Some(k), Some(b)) = (cf_string(kind), cf_string(bundle)) else { return false };
+    unsafe { LSSetDefaultRoleHandlerForContentType(k.0, ALL_ROLES, b.0) == 0 }
+}
+
+/// The system's file type identifier for an extension.
+fn type_of(ext: &str) -> Option<Owned> {
+    unsafe {
+        let tag = CFStringCreateWithBytes(null(), ext.as_ptr(), ext.len() as isize, UTF8, 0);
+        let tag = Owned::new(tag)?;
+        let class = kUTTagClassFilenameExtension;
+        Owned::new(UTTypeCreatePreferredIdentifierForTag(class, tag.0, null()))
+    }
+}
+
+/// An open image. `'a` keeps alive the memory being read from.
+pub struct Source<'a> {
+    src: Owned,
+    _data: Option<Owned>,
+    _life: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a> Source<'a> {
+    pub fn from_path(path: &Path) -> Option<Source<'static>> {
+        let u = url(path)?;
+        let src = unsafe { Owned::new(CGImageSourceCreateWithURL(u.0, null()))? };
+        Some(Source { src, _data: None, _life: std::marker::PhantomData })
+    }
+
+    /// `ext` is a RAW file's extension: from bare data the system could take it for a plain TIFF.
+    pub fn from_bytes(bytes: &'a [u8], ext: Option<&str>) -> Option<Source<'a>> {
+        unsafe {
+            let hint = ext.and_then(type_of);
+            let opts = hint.as_ref().and_then(|h| dict(&[(kCGImageSourceTypeIdentifierHint, h.0)]));
+            let data = Owned::new(CFDataCreateWithBytesNoCopy(
+                null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+                kCFAllocatorNull,
+            ))?;
+            let src = Owned::new(CGImageSourceCreateWithData(data.0, opts.as_ref().map_or(null(), |o| o.0)))?;
+            Some(Source { src, _data: Some(data), _life: std::marker::PhantomData })
+        }
+    }
+
+    /// The image downscaled so that the longer side is at most `max_px`, already correctly rotated.
+    pub fn thumbnail(&self, max_px: u32) -> Option<Picture<'a>> {
+        unsafe {
+            let n = max_px as i32;
+            let size = Owned::new(CFNumberCreate(null(), INT32, (&raw const n).cast()))?;
+            let opts = dict(&[
+                (kCGImageSourceCreateThumbnailFromImageAlways, kCFBooleanTrue),
+                (kCGImageSourceCreateThumbnailWithTransform, kCFBooleanTrue),
+                (kCGImageSourceShouldCache, kCFBooleanFalse),
+                (kCGImageSourceThumbnailMaxPixelSize, size.0),
+            ])?;
+            let img = Owned::new(CGImageSourceCreateThumbnailAtIndex(self.src.0, 0, opts.0))?;
+            Some(Picture { img, _life: std::marker::PhantomData })
+        }
+    }
+
+    pub fn info(&self) -> Info {
+        let mut out = Info::default();
+        unsafe {
+            let Some(p) = Owned::new(CGImageSourceCopyPropertiesAtIndex(self.src.0, 0, null()))
+            else {
+                return out;
+            };
+            let w = number(p.0, kCGImagePropertyPixelWidth).unwrap_or(0.0) as u32;
+            let h = number(p.0, kCGImagePropertyPixelHeight).unwrap_or(0.0) as u32;
+            out.orientation = number(p.0, kCGImagePropertyOrientation).unwrap_or(1.0) as u16;
+            out.size = if out.orientation >= 5 { [h, w] } else { [w, h] };
+            let exif = CFDictionaryGetValue(p.0, kCGImagePropertyExifDictionary);
+            if !exif.is_null() {
+                out.aperture = number(exif, kCGImagePropertyExifFNumber);
+                out.exposure = number(exif, kCGImagePropertyExifExposureTime);
+                out.focal = number(exif, kCGImagePropertyExifFocalLength);
+                out.lens = string(exif, kCGImagePropertyExifLensModel);
+                out.taken = string(exif, kCGImagePropertyExifDateTimeOriginal);
+                let iso = CFDictionaryGetValue(exif, kCGImagePropertyExifISOSpeedRatings);
+                if !iso.is_null()
+                    && CFGetTypeID(iso) == CFArrayGetTypeID()
+                    && CFArrayGetCount(iso) > 0
+                {
+                    out.iso = as_number(CFArrayGetValueAtIndex(iso, 0));
+                }
+            }
+            let tiff = CFDictionaryGetValue(p.0, kCGImagePropertyTIFFDictionary);
+            if !tiff.is_null() {
+                out.camera = string(tiff, kCGImagePropertyTIFFModel);
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Info {
+    pub size: [u32; 2],
+    pub orientation: u16,
+    pub camera: Option<String>,
+    pub lens: Option<String>,
+    pub taken: Option<String>,
+    pub aperture: Option<f64>,
+    pub exposure: Option<f64>,
+    pub iso: Option<f64>,
+    pub focal: Option<f64>,
+}
+
+unsafe fn as_number(v: Ref) -> Option<f64> {
+    unsafe {
+        if v.is_null() || CFGetTypeID(v) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out = 0f64;
+        (CFNumberGetValue(v, FLOAT64, (&raw mut out).cast()) != 0).then_some(out)
+    }
+}
+
+unsafe fn number(d: Ref, key: Ref) -> Option<f64> {
+    unsafe { as_number(CFDictionaryGetValue(d, key)) }
+}
+
+unsafe fn string(d: Ref, key: Ref) -> Option<String> {
+    unsafe {
+        let v = CFDictionaryGetValue(d, key);
+        if v.is_null() || CFGetTypeID(v) != CFStringGetTypeID() {
+            return None;
+        }
+        let mut buf = [0u8; 256];
+        if CFStringGetCString(v, buf.as_mut_ptr(), buf.len() as isize, UTF8) == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|b| *b == 0)?;
+        let s = String::from_utf8_lossy(&buf[..end]).trim().to_owned();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+/// A decoded system image.
+pub struct Picture<'a> {
+    img: Owned,
+    _life: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl Picture<'_> {
+    pub fn size(&self) -> [usize; 2] {
+        unsafe { [CGImageGetWidth(self.img.0), CGImageGetHeight(self.img.0)] }
+    }
+
+    pub fn has_alpha(&self) -> bool {
+        // 0 = none, 5 and 6 = the channel is skipped.
+        !matches!(unsafe { CGImageGetAlphaInfo(self.img.0) }, 0 | 5 | 6)
+    }
+
+    /// Pixels in display colors, optionally also downscaled to `max_px`.
+    pub fn pixels(&self, max_px: Option<u32>) -> Option<Pixels> {
+        self.pixels_in(max_px, display_space())
+    }
+
+    pub fn pixels_p3(&self) -> Option<Pixels> {
+        let p3 = unsafe { Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3)) }?;
+        self.pixels_in(None, p3.0)
+    }
+
+    fn pixels_in(&self, max_px: Option<u32>, space: Ref) -> Option<Pixels> {
+        let [w, h] = self.size();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (mut dw, mut dh) = (w, h);
+        if let Some(m) = max_px {
+            let k = m as f64 / w.max(h) as f64;
+            if k < 1.0 {
+                dw = ((w as f64 * k).round() as usize).max(1);
+                dh = ((h as f64 * k).round() as usize).max(1);
+            }
+        }
+        let mut px = vec![Color32::TRANSPARENT; dw.checked_mul(dh)?];
+        unsafe {
+            // 1 = alpha last, premultiplied: exactly the byte order of Color32.
+            let ctx = Owned::new(CGBitmapContextCreate(
+                px.as_mut_ptr().cast(),
+                dw,
+                dh,
+                8,
+                dw * 4,
+                space,
+                1,
+            ))?;
+            CGContextSetInterpolationQuality(ctx.0, if dw < w { 2 } else { 1 });
+            let r = CGRect { x: 0.0, y: 0.0, w: dw as f64, h: dh as f64 };
+            CGContextDrawImage(ctx.0, r, self.img.0);
+        }
+        Some(Pixels { size: [dw, dh], px })
+    }
+
+    /// `orientation` is the EXIF tag; the image is rotated by it only when read.
+    pub fn save_jpeg(&self, path: &Path, quality: f64, orientation: u16) -> bool {
+        unsafe {
+            let Some(u) = url(path) else { return false };
+            let kind = b"public.jpeg";
+            let Some(kind) = Owned::new(CFStringCreateWithBytes(
+                null(),
+                kind.as_ptr(),
+                kind.len() as isize,
+                UTF8,
+                0,
+            )) else {
+                return false;
+            };
+            let Some(dst) =
+                Owned::new(CGImageDestinationCreateWithURL(u.0, kind.0, 1, null()))
+            else {
+                return false;
+            };
+            let Some(q) = Owned::new(CFNumberCreate(null(), FLOAT64, (&raw const quality).cast()))
+            else {
+                return false;
+            };
+            let turn = orientation as i32;
+            let Some(turn) = Owned::new(CFNumberCreate(null(), INT32, (&raw const turn).cast()))
+            else {
+                return false;
+            };
+            let Some(props) = dict(&[
+                (kCGImageDestinationLossyCompressionQuality, q.0),
+                (kCGImagePropertyOrientation, turn.0),
+            ]) else {
+                return false;
+            };
+            CGImageDestinationAddImage(dst.0, self.img.0, props.0);
+            CGImageDestinationFinalize(dst.0)
+        }
+    }
+}
+
+/// Saves pixels (Display P3) as a JPEG with the shooting data from the original photo.
+pub fn save_edited(px: &Pixels, source: &Path, to: &Path) -> bool {
+    let make = || unsafe {
+        let [w, h] = px.size;
+        let space = Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3))?;
+        // 5 = the fourth byte is skipped. The memory is only read, the image makes its own copy.
+        let data = px.px.as_ptr().cast_mut().cast();
+        let ctx = Owned::new(CGBitmapContextCreate(data, w, h, 8, w * 4, space.0, 5))?;
+        let img = Owned::new(CGBitmapContextCreateImage(ctx.0))?;
+        let kind = cf_string("public.jpeg")?;
+        let u = url(to)?;
+        let dst = Owned::new(CGImageDestinationCreateWithURL(u.0, kind.0, 1, null()))?;
+        let quality = 0.93f64;
+        let q = Owned::new(CFNumberCreate(null(), FLOAT64, (&raw const quality).cast()))?;
+        let one = 1i32;
+        let one = Owned::new(CFNumberCreate(null(), INT32, (&raw const one).cast()))?;
+        let mut pairs = vec![
+            (kCGImageDestinationLossyCompressionQuality, q.0),
+            (kCGImagePropertyOrientation, one.0),
+        ];
+        let old = Source::from_path(source)
+            .and_then(|s| Owned::new(CGImageSourceCopyPropertiesAtIndex(s.src.0, 0, null())));
+        let mut kept = Vec::new();
+        if let Some(old) = &old {
+            // Dimensions and orientation no longer apply, the other data does.
+            for (part, stale) in [
+                (kCGImagePropertyExifDictionary, &[kCGImagePropertyExifPixelXDimension, kCGImagePropertyExifPixelYDimension][..]),
+                (kCGImagePropertyTIFFDictionary, &[kCGImagePropertyTIFFOrientation][..]),
+                (kCGImagePropertyGPSDictionary, &[][..]),
+            ] {
+                let d = CFDictionaryGetValue(old.0, part);
+                if d.is_null() {
+                    continue;
+                }
+                if let Some(copy) = Owned::new(CFDictionaryCreateMutableCopy(null(), 0, d)) {
+                    stale.iter().for_each(|k| CFDictionaryRemoveValue(copy.0, *k));
+                    pairs.push((part, copy.0));
+                    kept.push(copy);
+                }
+            }
+        }
+        let props = dict(&pairs)?;
+        CGImageDestinationAddImage(dst.0, img.0, props.0);
+        Some(CGImageDestinationFinalize(dst.0))
+    };
+    make().unwrap_or(false)
+}
+
+#[link(name = "CoreImage", kind = "framework")]
+unsafe extern "C" {
+    static kCIFormatRGBA8: i32;
+    static kCIContextCacheIntermediates: Ref;
+    static kCIContextPriorityRequestLow: Ref;
+}
+
+// SAFETY: the same layout as CGRect in CoreGraphics (origin and size, four f64).
+unsafe impl objc2::Encode for CGRect {
+    const ENCODING: objc2::Encoding = {
+        use objc2::Encoding::{Double, Struct};
+        Struct("CGRect", &[Struct("CGPoint", &[Double, Double]), Struct("CGSize", &[Double, Double])])
+    };
+}
+
+/// Where the RAW to develop is.
+pub enum Raw<'a> {
+    File(&'a Path),
+    Bytes(&'a [u8], &'a str),
+}
+
+/// Develops a RAW on the graphics card straight at the reduced size, already rotated and in display colors.
+/// Several times less memory and about half the time compared with `Source::thumbnail`, the image is
+/// the same. `None` means the system cannot do it this way and `Source` has to be used.
+pub fn develop(raw: Raw, max_px: u32) -> Option<Pixels> {
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{class, msg_send};
+    struct Context(*mut AnyObject);
+    // SAFETY: CIContext is documented as immutable and safe across threads.
+    unsafe impl Send for Context {}
+    unsafe impl Sync for Context {}
+    static CONTEXT: OnceLock<Context> = OnceLock::new();
+
+    let class = AnyClass::get(c"CIRAWFilter")?;
+    // SAFETY: CFURL, CFData and CFString are also NSURL, NSData and NSString; the data outlives the filter
+    // and the image, which are both released together with the pool.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let (_u, _data, _kind);
+        let f: *mut AnyObject = match raw {
+            Raw::File(p) => {
+                _u = url(p)?;
+                msg_send![class, filterWithImageURL: _u.0.cast::<AnyObject>()]
+            }
+            Raw::Bytes(b, ext) => {
+                _kind = type_of(ext)?;
+                _data = Owned::new(CFDataCreateWithBytesNoCopy(null(), b.as_ptr(), b.len() as isize, kCFAllocatorNull))?;
+                msg_send![class, filterWithImageData: _data.0.cast::<AnyObject>(), identifierHint: _kind.0.cast::<AnyObject>()]
+            }
+        };
+        if f.is_null() {
+            return None;
+        }
+        let whole: *mut AnyObject = msg_send![f, outputImage];
+        if whole.is_null() {
+            return None;
+        }
+        let r: CGRect = msg_send![whole, extent];
+        let long = r.w.max(r.h);
+        if !(1.0..100_000.0).contains(&long) {
+            return None;
+        }
+        let k = max_px as f64 / long;
+        let image = if k < 1.0 {
+            let _: () = msg_send![f, setScaleFactor: k as f32];
+            msg_send![f, outputImage]
+        } else {
+            whole
+        };
+        if image.is_null() {
+            return None;
+        }
+        // Only whole pixels: a partly covered edge would be see-through.
+        let r: CGRect = msg_send![image, extent];
+        let (x, y) = ((r.x - 0.01).ceil(), (r.y - 0.01).ceil());
+        let (w, h) = ((r.x + r.w + 0.01).floor() - x, (r.y + r.h + 0.01).floor() - y);
+        if !(1.0..100_000.0).contains(&w) || !(1.0..100_000.0).contains(&h) {
+            return None;
+        }
+        let ctx = CONTEXT.get_or_init(|| {
+            let opts: *mut AnyObject = msg_send![class!(NSMutableDictionary), dictionary];
+            // Every photo is developed just once, and drawing the window goes first, otherwise it stutters.
+            for (key, on) in [(kCIContextCacheIntermediates, false), (kCIContextPriorityRequestLow, true)] {
+                let v: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: on];
+                let _: () = msg_send![opts, setObject: v, forKey: key.cast::<AnyObject>()];
+            }
+            let c: *mut AnyObject = msg_send![class!(CIContext), contextWithOptions: opts];
+            Context(if c.is_null() { c } else { msg_send![c, retain] })
+        });
+        if ctx.0.is_null() {
+            return None;
+        }
+        let size = [w as usize, h as usize];
+        let mut px = vec![Color32::TRANSPARENT; size[0].checked_mul(size[1])?];
+        let _: () = msg_send![
+            ctx.0,
+            render: image,
+            toBitmap: px.as_mut_ptr().cast::<c_void>(),
+            rowBytes: (size[0] * 4) as isize,
+            bounds: CGRect { x, y, w, h },
+            format: kCIFormatRGBA8,
+            colorSpace: display_space().cast_mut()
+        ];
+        // When rendering fails the system only logs it and leaves the memory as it was.
+        px.iter().step_by(px.len() / 64 + 1).any(|c| c.a() > 0).then_some(Pixels { size, px })
+    })
+}
+
+/// Light temperature and tint the camera shot the RAW with. The start of the file is enough.
+pub fn as_shot(head: &[u8], ext: &str) -> Option<[f32; 2]> {
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::msg_send;
+    let class = AnyClass::get(c"CIRAWFilter")?;
+    let kind = type_of(ext)?;
+    // SAFETY: CFData and CFString are also NSData and NSString; the data outlives the filter.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let data = Owned::new(CFDataCreateWithBytesNoCopy(null(), head.as_ptr(), head.len() as isize, kCFAllocatorNull))?;
+        let f: *mut AnyObject = msg_send![class, filterWithImageData: data.0.cast::<AnyObject>(), identifierHint: kind.0.cast::<AnyObject>()];
+        if f.is_null() {
+            return None;
+        }
+        let k: f32 = msg_send![f, neutralTemperature];
+        let t: f32 = msg_send![f, neutralTint];
+        ((1500.0..60_000.0).contains(&k) && t.abs() <= 300.0).then_some([k, t])
+    })
+}
+
+/// Applications that can open the file, except this one.
+pub fn openers(path: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let list = url(path).and_then(|u| unsafe { Owned::new(LSCopyApplicationURLsForURL(u.0, ALL_ROLES)) });
+    let Some(list) = list else { return out };
+    unsafe {
+        for i in 0..CFArrayGetCount(list.0) {
+            let mut buf = [0u8; 1024];
+            let u = CFArrayGetValueAtIndex(list.0, i);
+            if CFURLGetFileSystemRepresentation(u, 1, buf.as_mut_ptr(), buf.len() as isize) != 0 {
+                let end = buf.iter().position(|b| *b == 0).unwrap_or(0);
+                out.push(std::ffi::OsStr::from_bytes(&buf[..end]).into());
+            }
+        }
+    }
+    // The same application is often on the disk more than once; once is enough.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| p.file_name().is_some_and(|n| n != "Blesk.app" && seen.insert(n.to_owned())));
+    out.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    out
+}
+
+pub fn copy_files(paths: &[PathBuf]) -> bool {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    let urls: Vec<_> = paths.iter().filter_map(|p| url(p)).collect();
+    if urls.is_empty() {
+        return false;
+    }
+    // SAFETY: CFURL is also an NSURL; called from the main thread.
+    unsafe {
+        let board: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+        let list: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+        for u in &urls {
+            let _: () = msg_send![list, addObject: u.0.cast::<AnyObject>()];
+        }
+        let _: isize = msg_send![board, clearContents];
+        msg_send![board, writeObjects: list]
+    }
+}
+
+/// Moves a file to the Trash and says where it lies there. Never deletes it permanently;
+/// `None` means that the file stayed where it was.
+pub fn trash(path: &Path) -> Option<Option<PathBuf>> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    let u = url(path)?;
+    // SAFETY: the default NSFileManager may be used from any thread.
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let files: *mut AnyObject = msg_send![class!(NSFileManager), defaultManager];
+        let none = std::ptr::null_mut::<*mut AnyObject>();
+        let mut to: *mut AnyObject = std::ptr::null_mut();
+        let ok: bool = msg_send![files, trashItemAtURL: u.0.cast::<AnyObject>(), resultingItemURL: &raw mut to, error: none];
+        if !ok {
+            return None;
+        }
+        if to.is_null() {
+            return Some(None);
+        }
+        let p: *const std::ffi::c_char = msg_send![to, fileSystemRepresentation];
+        let text = (!p.is_null()).then(|| std::ffi::CStr::from_ptr(p).to_bytes());
+        Some(text.map(|b| std::ffi::OsStr::from_bytes(b).into()))
+    })
+}
+
+pub fn set_wallpaper(path: &Path) -> bool {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    let Some(u) = url(path) else { return false };
+    // SAFETY: called from the window's main thread; mainScreen may be nil.
+    unsafe {
+        let screen: *mut AnyObject = msg_send![class!(NSScreen), mainScreen];
+        if screen.is_null() {
+            return false;
+        }
+        let space: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let options: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+        let none = std::ptr::null_mut::<*mut AnyObject>();
+        msg_send![space, setDesktopImageURL: u.0.cast::<AnyObject>(), forScreen: screen, options: options, error: none]
+    }
+}
+
+#[derive(Clone)]
+pub struct Pixels {
+    pub size: [usize; 2],
+    pub px: Vec<Color32>,
+}
+
+impl Pixels {
+    /// Rotation by the EXIF tag (1 to 8).
+    pub fn oriented(self, o: u16) -> Pixels {
+        if !(2..=8).contains(&o) {
+            return self;
+        }
+        let [w, h] = self.size;
+        let (nw, nh) = if o >= 5 { (h, w) } else { (w, h) };
+        let mut px = Vec::with_capacity(w * h);
+        for y in 0..nh {
+            for x in 0..nw {
+                let (sx, sy) = match o {
+                    2 => (w - 1 - x, y),
+                    3 => (w - 1 - x, h - 1 - y),
+                    4 => (x, h - 1 - y),
+                    5 => (y, x),
+                    6 => (y, h - 1 - x),
+                    7 => (w - 1 - y, h - 1 - x),
+                    _ => (w - 1 - y, x),
+                };
+                px.push(self.px[sy * w + sx]);
+            }
+        }
+        Pixels { size: [nw, nh], px }
+    }
+
+    /// Fast downscaling by averaging; quite enough for tiny thumbnails.
+    pub fn shrunk(&self, max_px: usize) -> Pixels {
+        let [w, h] = self.size;
+        let long = w.max(h);
+        if long <= max_px {
+            return self.clone();
+        }
+        let nw = (w * max_px / long).max(1);
+        let nh = (h * max_px / long).max(1);
+        let mut px = Vec::with_capacity(nw * nh);
+        for y in 0..nh {
+            let (y0, y1) = (y * h / nh, ((y + 1) * h / nh).max(y * h / nh + 1));
+            for x in 0..nw {
+                let (x0, x1) = (x * w / nw, ((x + 1) * w / nw).max(x * w / nw + 1));
+                let mut s = [0u32; 4];
+                for sy in y0..y1 {
+                    for c in &self.px[sy * w + x0..sy * w + x1] {
+                        for (a, b) in s.iter_mut().zip(c.to_array()) {
+                            *a += b as u32;
+                        }
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as u32;
+                let [r, g, b, a] = s.map(|v| (v / n) as u8);
+                px.push(Color32::from_rgba_premultiplied(r, g, b, a));
+            }
+        }
+        Pixels { size: [nw, nh], px }
+    }
+}
+
+/// Height of the camera notch at the top edge of the display, in points.
+pub fn notch_height() -> f32 {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    #[repr(C)]
+    struct Insets {
+        top: f64,
+        left: f64,
+        bottom: f64,
+        right: f64,
+    }
+    // SAFETY: NSEdgeInsets is four doubles; the names only serve to describe the type.
+    unsafe impl objc2::Encode for Insets {
+        const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+            "NSEdgeInsets",
+            &[f64::ENCODING, f64::ENCODING, f64::ENCODING, f64::ENCODING],
+        );
+    }
+    // SAFETY: called from the window's main thread; mainScreen may be nil.
+    unsafe {
+        let screen: *mut AnyObject = msg_send![class!(NSScreen), mainScreen];
+        if screen.is_null() {
+            return 0.0;
+        }
+        let i: Insets = msg_send![screen, safeAreaInsets];
+        i.top as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Pixels {
+        // 1 2 3
+        // 4 5 6
+        let px = (1..=6).map(Color32::from_gray).collect();
+        Pixels { size: [3, 2], px }
+    }
+
+    fn grays(p: &Pixels) -> Vec<u8> {
+        p.px.iter().map(|c| c.r()).collect()
+    }
+
+    #[test]
+    fn orientation() {
+        // 6 = needs a 90° clockwise rotation.
+        let p = sample().oriented(6);
+        assert_eq!(p.size, [2, 3]);
+        assert_eq!(grays(&p), [4, 1, 5, 2, 6, 3]);
+        // 8 = 90° counterclockwise.
+        assert_eq!(grays(&sample().oriented(8)), [3, 6, 2, 5, 1, 4]);
+        assert_eq!(grays(&sample().oriented(3)), [6, 5, 4, 3, 2, 1]);
+        assert_eq!(grays(&sample().oriented(1)), [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn shrink_keeps_shape() {
+        let p = Pixels { size: [400, 200], px: vec![Color32::from_gray(80); 80_000] };
+        let s = p.shrunk(100);
+        assert_eq!(s.size, [100, 50]);
+        assert!(s.px.iter().all(|c| c.r() == 80));
+    }
+}

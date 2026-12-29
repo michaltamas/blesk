@@ -1,0 +1,450 @@
+//! Thumbnails: made on several threads, stored on disk and in GPU memory.
+//! What is on screen right now always has priority.
+
+use crate::decode;
+use crate::decode::{Decoded, Meta};
+use crate::disk;
+use crate::mac::{Pixels, Source};
+use crate::scan::Item;
+use crate::settings;
+use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Longer side of a thumbnail in pixels.
+pub const THUMB_PX: u32 = 400;
+/// A bigger tier for enlarged thumbnails on high-density displays.
+pub const LARGE_PX: u32 = 800;
+/// A tiny version that stays in memory for the whole folder.
+const MINI_PX: usize = 128;
+/// JPEG quality in the disk cache.
+pub const CACHE_QUALITY: f64 = 0.7;
+const GPU_BYTES: usize = 700 << 20;
+const MINI_LIMIT: usize = 6000;
+const DISK_BYTES: u64 = 4 << 30;
+/// How many network photos are prepared ahead at once.
+const REMOTE_IDLE: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Tier {
+    /// Only the tiny version, made ahead for the whole folder.
+    Mini,
+    Normal,
+    Large,
+}
+
+type Key = (u64, Tier);
+
+#[derive(Default)]
+struct Queue {
+    wanted: Vec<(Arc<Item>, Tier)>,
+    idle: Vec<Arc<Item>>,
+    busy: HashSet<Key>,
+    /// What is still on screen; downloading of the rest gets cancelled.
+    live: HashSet<Key>,
+    idle_busy: usize,
+    closed: bool,
+}
+
+struct Shared {
+    q: Mutex<Queue>,
+    bell: Condvar,
+    cache: Option<PathBuf>,
+    idle_limit: usize,
+}
+
+struct Done {
+    key: Key,
+    image: Option<(Pixels, Pixels)>,
+    meta: Option<Meta>,
+    /// Left the screen in the meantime, so the read was cancelled.
+    dropped: bool,
+    look: Version,
+}
+
+/// Which settings a picture was made from: the .xmp file and the order of changes in the program.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Version {
+    pub stamp: u64,
+    pub age: u64,
+}
+
+struct Tex {
+    handle: TextureHandle,
+    used: u64,
+    bytes: usize,
+    look: Version,
+}
+
+pub struct Thumbs {
+    shared: Arc<Shared>,
+    inbox: Receiver<Done>,
+    big: HashMap<Key, Tex>,
+    mini: HashMap<u64, Tex>,
+    failed: HashSet<u64>,
+    /// Dates and dimensions obtained while making thumbnails.
+    pub metas: Vec<(u64, Meta)>,
+    bytes: usize,
+    frame: u64,
+    /// What we asked for last; the same request is not sent again.
+    last: Vec<Key>,
+    /// Since which settings change a photo's pictures are up to date.
+    changed: HashMap<u64, u64>,
+}
+
+pub fn workers() -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // The rest of the CPU is left to the window and the system.
+    (cores * 2 / 3).clamp(3, 12)
+}
+
+impl Thumbs {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let n = workers();
+        let shared = Arc::new(Shared {
+            q: Mutex::default(),
+            bell: Condvar::new(),
+            cache: disk::cache_dir(),
+            idle_limit: (n / 2).max(1),
+        });
+        let (tx, inbox) = channel();
+        for _ in 0..n {
+            let (s, tx, ctx) = (shared.clone(), tx.clone(), ctx.clone());
+            std::thread::spawn(move || work(&s, &tx, &ctx));
+        }
+        if let Some(dir) = shared.cache.clone() {
+            std::thread::spawn(move || prune(&dir));
+        }
+        Self {
+            shared,
+            inbox,
+            big: HashMap::new(),
+            mini: HashMap::new(),
+            failed: HashSet::new(),
+            metas: Vec::new(),
+            bytes: 0,
+            frame: 0,
+            last: Vec::new(),
+            changed: HashMap::new(),
+        }
+    }
+
+    /// The photo has different settings. The old thumbnail stays visible until the new one is ready.
+    pub fn renew(&mut self, id: u64, age: u64) {
+        self.changed.insert(id, age);
+        self.last.clear();
+    }
+
+    /// The settings are written; `old` and `new` differ when they were written into the photo itself.
+    pub fn saved(&mut self, old: u64, new: u64, stamp: u64) {
+        if let Some(a) = self.changed.remove(&old) {
+            self.changed.insert(new, a);
+        }
+        let mine = |t: &Tex, changed: &HashMap<u64, u64>| t.look.age >= changed.get(&new).copied().unwrap_or(0);
+        for tier in [Tier::Normal, Tier::Large] {
+            if let Some(mut t) = self.big.remove(&(old, tier)) {
+                if mine(&t, &self.changed) {
+                    t.look.stamp = stamp;
+                }
+                self.big.insert((new, tier), t);
+            }
+        }
+        if let Some(mut t) = self.mini.remove(&old) {
+            if mine(&t, &self.changed) {
+                t.look.stamp = stamp;
+            }
+            self.mini.insert(new, t);
+        }
+        self.last.clear();
+    }
+
+    /// Is the thumbnail made from the current settings?
+    fn has(&self, i: &Item, tier: Tier) -> bool {
+        let t = if tier == Tier::Mini { self.mini.get(&i.id) } else { self.big.get(&(i.id, tier)) };
+        t.is_some_and(|t| t.look.stamp == i.stamp() && t.look.age >= self.changed.get(&i.id).copied().unwrap_or(0))
+    }
+
+    /// Takes over finished thumbnails. A time cap keeps scrolling smooth.
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        self.frame += 1;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(4) {
+            let Ok(d) = self.inbox.try_recv() else { return };
+            if d.dropped || d.look.age < self.changed.get(&d.key.0).copied().unwrap_or(0) {
+                self.last.clear();
+                continue;
+            }
+            if let Some(m) = d.meta {
+                self.metas.push((d.key.0, m));
+            }
+            let Some((image, mini)) = d.image else {
+                self.failed.insert(d.key.0);
+                continue;
+            };
+            let used = self.frame;
+            if self.mini.get(&d.key.0).is_none_or(|t| t.look != d.look) {
+                self.mini.insert(d.key.0, upload(ctx, mini, used, d.look));
+            }
+            if d.key.1 != Tier::Mini {
+                let t = upload(ctx, image, used, d.look);
+                self.bytes += t.bytes;
+                if let Some(old) = self.big.insert(d.key, t) {
+                    self.bytes -= old.bytes;
+                }
+            }
+            self.evict();
+        }
+        // The rest gets its turn in the next frame.
+        ctx.request_repaint();
+    }
+
+    fn evict(&mut self) {
+        if self.bytes > GPU_BYTES {
+            let mut old: Vec<_> = self.big.iter().map(|(k, t)| (t.used, *k)).collect();
+            old.sort_unstable_by_key(|o| o.0);
+            for (used, k) in old {
+                if self.bytes < GPU_BYTES * 3 / 4 || used + 2 > self.frame {
+                    break;
+                }
+                if let Some(t) = self.big.remove(&k) {
+                    self.bytes -= t.bytes;
+                }
+            }
+        }
+        if self.mini.len() > MINI_LIMIT {
+            let mut old: Vec<_> = self.mini.iter().map(|(k, t)| (t.used, *k)).collect();
+            old.sort_unstable();
+            for (_, k) in old.into_iter().take(MINI_LIMIT / 8) {
+                self.mini.remove(&k);
+            }
+        }
+    }
+
+    /// The best picture available right now, and its size in pixels.
+    pub fn best(&mut self, id: u64, tier: Tier) -> Option<(TextureId, egui::Vec2)> {
+        let order: &[Tier] = match tier {
+            Tier::Large => &[Tier::Large, Tier::Normal],
+            Tier::Normal => &[Tier::Normal, Tier::Large],
+            Tier::Mini => &[],
+        };
+        let frame = self.frame;
+        for t in order {
+            if let Some(x) = self.big.get_mut(&(id, *t)) {
+                x.used = frame;
+                return Some((x.handle.id(), x.handle.resolution_vec2()));
+            }
+        }
+        if let Some(x) = self.mini.get_mut(&id) {
+            x.used = frame;
+            return Some((x.handle.id(), x.handle.resolution_vec2()));
+        }
+        if tier == Tier::Mini {
+            return self.best_big(id);
+        }
+        None
+    }
+
+    fn best_big(&mut self, id: u64) -> Option<(TextureId, egui::Vec2)> {
+        let x = self.big.get(&(id, Tier::Normal)).or_else(|| self.big.get(&(id, Tier::Large)))?;
+        Some((x.handle.id(), x.handle.resolution_vec2()))
+    }
+
+    pub fn failed(&self, id: u64) -> bool {
+        self.failed.contains(&id)
+    }
+
+    /// What is needed right now, most important first.
+    pub fn want(&mut self, list: impl Iterator<Item = (Arc<Item>, Tier)>) {
+        let list: Vec<_> = list.collect();
+        // From the network, tiny thumbnails of all first, sharp ones after: you see at once what is where.
+        let first: Vec<_> = list
+            .iter()
+            .filter(|(i, t)| i.remote && *t != Tier::Mini && !self.has(i, *t))
+            .map(|(i, _)| (i.clone(), Tier::Mini))
+            .collect();
+        let wanted: Vec<_> = first
+            .into_iter()
+            .chain(list)
+            .filter(|(i, t)| {
+                !self.failed.contains(&i.id) && !self.has(i, *t)
+            })
+            .collect();
+        let keys: Vec<Key> = wanted.iter().map(|(i, t)| (i.id, *t)).collect();
+        if keys == self.last {
+            return;
+        }
+        self.last = keys;
+        if let Ok(mut q) = self.shared.q.lock() {
+            q.live = self.last.iter().copied().collect();
+            q.wanted = wanted;
+        }
+        self.shared.bell.notify_all();
+    }
+
+    /// The whole folder, for unhurried processing in the background.
+    pub fn prepare(&mut self, items: Vec<Arc<Item>>) {
+        let mut items = items;
+        items.retain(|i| !self.has(i, Tier::Mini) && !self.failed.contains(&i.id));
+        if let Ok(mut q) = self.shared.q.lock() {
+            q.idle = items;
+            // Taken from the end.
+            q.idle.reverse();
+            let extra = q.idle.len().saturating_sub(MINI_LIMIT * 3 / 4);
+            q.idle.drain(..extra);
+        }
+        self.shared.bell.notify_all();
+    }
+
+    /// The folder was reloaded: what failed before (disconnected NAS) is tried once more.
+    pub fn forgive(&mut self) {
+        self.failed.clear();
+        self.last.clear();
+    }
+}
+
+impl Drop for Thumbs {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.shared.q.lock() {
+            q.closed = true;
+        }
+        self.shared.bell.notify_all();
+    }
+}
+
+fn upload(ctx: &egui::Context, p: Pixels, used: u64, look: Version) -> Tex {
+    let bytes = p.px.len() * 4;
+    let handle = ctx.load_texture("t", ColorImage::new(p.size, p.px), TextureOptions::LINEAR);
+    Tex { handle, used, bytes, look }
+}
+
+fn next(s: &Shared) -> Option<(Arc<Item>, Tier, bool)> {
+    let mut q = s.q.lock().ok()?;
+    loop {
+        if q.closed {
+            return None;
+        }
+        while !q.wanted.is_empty() {
+            let (item, tier) = q.wanted.remove(0);
+            if q.busy.insert((item.id, tier)) {
+                return Some((item, tier, false));
+            }
+        }
+        let limit = if q.idle.last().is_some_and(|i| i.remote) { REMOTE_IDLE } else { s.idle_limit };
+        if q.idle_busy < limit
+            && let Some(item) = q.idle.pop()
+        {
+            if q.busy.insert((item.id, Tier::Mini)) {
+                q.idle_busy += 1;
+                return Some((item, Tier::Mini, true));
+            }
+            continue;
+        }
+        q = s.bell.wait(q).ok()?;
+    }
+}
+
+fn work(s: &Shared, tx: &Sender<Done>, ctx: &egui::Context) {
+    while let Some((item, tier, idle)) = next(s) {
+        // A bad file must not bring down the thread.
+        let key = (item.id, tier);
+        let look = Version { stamp: item.stamp(), age: settings::age() };
+        let live = || idle || !item.remote || s.q.lock().is_ok_and(|q| !q.closed && q.live.contains(&key));
+        let made = std::panic::catch_unwind(|| make(&item, tier, s.cache.as_deref(), !idle, &live)).ok().flatten();
+        let dropped = made.is_none() && !live();
+        let (image, meta) = match made {
+            Some((p, meta)) => {
+                let mini = p.shrunk(MINI_PX);
+                (Some((p, mini)), meta)
+            }
+            None => (None, None),
+        };
+        if let Ok(mut q) = s.q.lock() {
+            q.busy.remove(&key);
+            if idle {
+                q.idle_busy -= 1;
+            }
+        }
+        if tx.send(Done { key, image, meta, dropped, look }).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// A thumbnail from disk, or a new one from the original file.
+pub fn make(
+    item: &Item,
+    tier: Tier,
+    cache: Option<&std::path::Path>,
+    urgent: bool,
+    go: &dyn Fn() -> bool,
+) -> Option<(Pixels, Option<Meta>)> {
+    // The settings from the start of the work decide, so they do not mix with newer ones.
+    let early = settings::known(item);
+    let reach = early.as_ref().map_or(THUMB_PX, |s| s.reach(THUMB_PX));
+    let px = if tier == Tier::Large || reach > THUMB_PX * 3 / 2 { LARGE_PX } else { THUMB_PX };
+    let d = plain(item, tier, px, cache, urgent, go)?;
+    let s = early.unwrap_or_else(|| disk::in_turn(item.remote, urgent, || settings::of(item)));
+    let d = settings::dress(item, &s, d);
+    Some((d.px, d.meta))
+}
+
+fn plain(
+    item: &Item,
+    tier: Tier,
+    px: u32,
+    cache: Option<&std::path::Path>,
+    urgent: bool,
+    go: &dyn Fn() -> bool,
+) -> Option<Decoded> {
+    let file = cache.map(|d| decode::thumb_file(d, item, px));
+    if let Some(f) = &file
+        && f.exists()
+        && let Some(p) = Source::from_path(f).and_then(|s| s.thumbnail(px)?.pixels(None))
+    {
+        let full = p.size.map(|n| n as u32);
+        return Some(Decoded { px: p, full, soft: false, meta: None, turn: 0 });
+    }
+    decode::saved(item, px, cache).or_else(|| {
+        disk::in_turn(item.remote, urgent, || {
+            if !go() {
+                return None;
+            }
+            if item.remote && tier == Tier::Mini {
+                decode::small(item, px, cache, go)
+            } else {
+                decode::quick(item, px, cache, go)
+            }
+        })
+    })
+}
+
+/// Deletes the oldest saved thumbnails when there are too many.
+fn prune(dir: &std::path::Path) {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jpg" || x == "preview"))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= DISK_BYTES {
+        return;
+    }
+    files.sort();
+    for (_, len, path) in files {
+        if total <= DISK_BYTES * 3 / 4 {
+            return;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total -= len;
+        }
+    }
+}

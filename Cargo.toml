@@ -1,0 +1,31 @@
+[package]
+name = "blesk"
+default-run = "blesk"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Fast photo browser including RAW files"
+license = "MIT"
+repository = "https://github.com/michaltamas/blesk"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "system_fonts", "wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+libc = "0.2"
+objc2 = "0.6"
+unicode-normalization = "0.1"
+winit = { version = "0.30", default-features = false }
+
+# The everyday build must be fast too: decoding without optimization would hold it back.
+[profile.dev]
+opt-level = 2
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

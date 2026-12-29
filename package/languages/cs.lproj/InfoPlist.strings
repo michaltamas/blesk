@@ -1,0 +1,7 @@
+"NSDesktopFolderUsageDescription" = "Blesk ukazuje fotky, které máš na ploše.";
+"NSDocumentsFolderUsageDescription" = "Blesk ukazuje fotky, které máš v Dokumentech.";
+"NSDownloadsFolderUsageDescription" = "Blesk ukazuje fotky, které máš ve Stažených.";
+"NSNetworkVolumesUsageDescription" = "Blesk ukazuje fotky, které máš na síťovém disku.";
+"NSRemovableVolumesUsageDescription" = "Blesk ukazuje fotky z paměťových karet a disků.";
+"Photo" = "Fotka";
+"Folder" = "Složka";

@@ -1,0 +1,7 @@
+"NSDesktopFolderUsageDescription" = "Blesk zeigt die Fotos auf deinem Schreibtisch.";
+"NSDocumentsFolderUsageDescription" = "Blesk zeigt die Fotos in deinen Dokumenten.";
+"NSDownloadsFolderUsageDescription" = "Blesk zeigt die Fotos in deinen Downloads.";
+"NSNetworkVolumesUsageDescription" = "Blesk zeigt die Fotos auf deinem Netzlaufwerk.";
+"NSRemovableVolumesUsageDescription" = "Blesk zeigt Fotos von Speicherkarten und Laufwerken.";
+"Photo" = "Foto";
+"Folder" = "Ordner";
