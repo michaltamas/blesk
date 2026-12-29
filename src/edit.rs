@@ -870,16 +870,34 @@ impl Base {
             (a + b) * 0.5
         };
         let mut l = start.clone();
-        let middle = |l: &Look| { let s = shares(l); (s(0.25) + s(0.5) * 2.0 + s(0.75)) / 4.0 };
-        let wish = find(-2.0, 2.5, 0.43, &|v| middle(&Look { exposure: v, ..start.clone() }));
-        // A night or a snow scene should stay what it is.
-        l.exposure = (wish * 0.6 * 20.0).round() / 20.0;
+        let two = |v: f32| (v * 100.0).round() / 100.0;
+        let part = |v: f32, max: f32| two(v.clamp(0.0, 1.0) * max);
+        let first = shares(&start);
+        // Only bright places that still have some drawing are worth toning down, a blown sky would turn gray.
+        let blown = [0.99, 0.97, 0.94, 0.9, 0.85, 0.8].iter().take_while(|q| first(**q) > 0.975).count() as f32 / 6.0;
+        let middle = |s: &dyn Fn(f32) -> f32| (s(0.25) + s(0.5) * 2.0 + s(0.75)) / 4.0;
+        let wish = find(-1.5, 2.5, 0.41, &|v| middle(&shares(&Look { exposure: v, ..start.clone() })));
+        l.exposure = if wish > 0.0 {
+            // Bright places tell a dark scene (a night, a hall with spotlights) from an underexposed photo:
+            // when they are already bright, the dark belongs to the photo.
+            let room = |share: f32, goal: f32| find(0.0, 2.0, goal, &|v| shares(&Look { exposure: v, ..start.clone() })(share));
+            (wish * 0.6).min(room(0.96, 0.86) * 0.3 + room(0.99, 0.93) * 0.7).min(1.2)
+        } else {
+            // Snow or white walls should stay white.
+            (wish * 0.3).max(-0.4) * (1.0 - blown)
+        };
+        l.exposure = (l.exposure * 20.0).round() / 20.0;
         let s = shares(&l);
-        let part = |v: f32, max: f32| (v.clamp(0.0, 1.0) * max * 100.0).round() / 100.0;
-        l.highlights = -part((s(0.95) - 0.78) / 0.2, 0.7);
-        l.shadows = part((0.2 - s(0.12)) / 0.2, 0.5);
-        l.whites = (find(-0.4, 0.5, 0.965, &|v| shares(&Look { whites: v, ..l.clone() })(0.995)) * 100.0).round() / 100.0;
-        l.blacks = (find(-0.5, 0.3, 0.02, &|v| shares(&Look { blacks: v, ..l.clone() })(0.005)) * 100.0).round() / 100.0;
+        // Shadows open where something is hidden in them; a place that is really black would only show noise.
+        let hidden = (s(0.35) / 0.12).clamp(0.0, 1.0);
+        l.shadows = part((0.3 - s(0.25)) / 0.25 * (0.4 + 0.6 * hidden), 0.3);
+        l.highlights = -part((s(0.93) - 0.8) / 0.18 * (1.0 - blown), 0.35);
+        l.contrast = part((0.75 - (first(0.9) - first(0.1))) / 0.4, 0.12);
+        // What was white stays white, only brightening may need a little taken back.
+        let low = if l.exposure > 0.0 { -0.1 } else { 0.0 };
+        l.whites = two(find(low, 0.35, 0.975, &|v| shares(&Look { whites: v, ..l.clone() })(0.995)));
+        // Black stays black, only a gray veil goes away.
+        l.blacks = two(find(-0.35, 0.0, 0.015, &|v| shares(&Look { blacks: v, ..l.clone() })(0.005)));
         // Paler photos get a little more color; what the user has already set stays.
         let gray = look.extra.as_ref().is_some_and(|x| x.gray);
         if look.vibrance == 0.0 && look.saturation == 0.0 && !gray {
@@ -893,7 +911,7 @@ impl Base {
             l.vibrance = part(smooth(vivid / 0.12) * (0.55 - vivid) / 0.35, 0.2);
         }
         Look {
-            exposure: l.exposure, contrast: 0.0, highlights: l.highlights, shadows: l.shadows, whites: l.whites, blacks: l.blacks, vibrance: l.vibrance,
+            exposure: l.exposure, contrast: l.contrast, highlights: l.highlights, shadows: l.shadows, whites: l.whites, blacks: l.blacks, vibrance: l.vibrance,
             ..look.clone()
         }
     }
@@ -1491,15 +1509,34 @@ mod tests {
                 Some([t, n]) => Look { temperature: t, tint: n, ..Look::default() },
                 None => Look::default(),
             };
-            let auto = b.auto(&white);
+            let auto = b.auto(&Look::default());
             for (n, l) in [("1", &Look::default()), ("2", &white), ("3", &auto)] {
                 let p = b.render(l);
                 let rgb: Vec<u8> = p.px.iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
                 image::save_buffer(out.join(format!("{}-{n}.png", i.name)), &rgb, p.size[0] as u32, p.size[1] as u32, image::ColorType::Rgb8).unwrap();
             }
-            Some(format!("{} {:?} -> {w:?} in {took:.1?}, vibrance {}", i.name, b.facts.white, auto.vibrance))
+            Some(format!("{} {:?} -> {w:?} in {took:.1?}, E {:+.2} C {:+.2} H {:+.2} S {:+.2} W {:+.2} B {:+.2} vibrance {}", i.name, b.facts.white, auto.exposure, auto.contrast, auto.highlights, auto.shadows, auto.whites, auto.blacks, auto.vibrance))
         });
         lines.into_iter().flatten().for_each(|l| println!("{l}"));
+    }
+
+    #[test]
+    fn automatic_light_keeps_the_scene() {
+        let made = |f: &dyn Fn(usize) -> u8| base(Pixels { size: [100, 100], px: (0..10_000).map(|i| Color32::from_gray(f(i))).collect() });
+        let dark = |i: usize| (i % 40) as u8;
+        // A dark hall with lit things in it stays dark and black stays black.
+        let hall = made(&|i| if i % 100 < 6 { 200 + (i % 50) as u8 } else { dark(i) });
+        let l = hall.auto(&Look::default());
+        assert!(l.exposure <= 0.9 && l.blacks <= 0.0 && l.shadows <= 0.3, "{l:?}");
+        // The same without anything bright is simply underexposed.
+        let under = made(&dark).auto(&Look::default());
+        assert!(under.exposure >= 1.0 && under.exposure > l.exposure, "{under:?}");
+        // White walls stay white and a blown sky does not turn gray.
+        let white = made(&|i| 200 + (i % 50) as u8);
+        assert!(white.auto(&Look::default()).exposure >= -0.4);
+        let sky = made(&|i| if i < 3000 { 255 } else { 30 + (i % 120) as u8 });
+        let l = sky.auto(&Look::default());
+        assert!(sky.render(&l).px[0].r() >= 245, "{l:?} {:?}", sky.render(&l).px[0]);
     }
 
     #[test]
