@@ -19,6 +19,12 @@ A fast photo browser for macOS, RAW files included. *Blesk* is Slovak for "light
 
 ![Editing](docs/editor.png)
 
+## Download
+
+Get the disk image from [Releases](https://github.com/michaltamas/blesk/releases/latest), open it and drag Blesk to Applications. It is signed and notarized by Apple.
+
+You need macOS 12 or newer and a Mac with Apple silicon (M1 or later). Intel Macs are not tested.
+
 ## Building
 
 You need macOS 12 or newer and [Rust](https://rustup.rs) 1.95 or newer.
@@ -35,8 +41,6 @@ To run it without installing:
 ```sh
 cargo run --release -- ~/Pictures
 ```
-
-The app is developed and tested on Apple silicon. It is not notarized by Apple, so an app downloaded from elsewhere than your own build has to be allowed in System Settings → Privacy & Security.
 
 ## Shortcuts
 
