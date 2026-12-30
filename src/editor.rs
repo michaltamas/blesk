@@ -17,7 +17,9 @@ use crate::mask::{Area, Local, Part, Sliders, Stroke as Paint};
 use crate::model;
 use crate::retouch::{self, Spot};
 use crate::scan::Item;
+use crate::frame::{self, Subject};
 use crate::history::Past;
+use crate::select::{Answer, Click, Selector};
 use crate::settings::{self, Change, Version};
 use crate::{panel, stage};
 use eframe::egui::{self, ColorImage, Id, Key, Rect, TextureHandle, TextureOptions, Vec2, pos2};
@@ -67,8 +69,13 @@ enum Msg {
     White(Option<[f32; 2]>),
     Camera(Option<Arc<Match>>),
     Upright(Option<Shape>),
+    /// What the photo is about, in the unturned photo.
+    Frame(Subject),
     Painted(Option<Paint>),
-    Object(Option<Paint>, bool),
+    /// `true` at the end: it corrects the last one.
+    Object(Option<Paint>, bool, Vec<Click>, bool),
+    /// The system is downloading the better selection.
+    Later,
     /// Source for a repaired place that Lightroom will use.
     Source(Arc<Vec<Paint>>, [f32; 2]),
     Failed,
@@ -111,10 +118,11 @@ enum Order {
     Camera,
     /// Perspective by the lines in the photo.
     Upright(Shape),
+    Frame,
     Layer(Look, Swatch),
     /// The object at a place of the unturned photo.
-    /// `true` when a layer should come of it, otherwise it gets removed.
-    Object([f32; 2], bool),
+    /// `true` when a layer should come of it, otherwise it gets removed. Other clicks correct the first one.
+    Object(Vec<Click>, bool),
 }
 
 /// Loaded photo: facts from the file and dimensions.
@@ -324,6 +332,9 @@ pub struct Editor {
     pub carry: Option<bool>,
     /// An object is being searched for.
     pub seeking: bool,
+    /// Clicks the last selected object came from, and what was found.
+    clicks: Vec<Click>,
+    found: Option<Paint>,
     /// Display pixels per photo pixel; `None` is the whole photo.
     pub zoom: Option<f32>,
     pub pan: Vec2,
@@ -463,6 +474,38 @@ pub fn histogram(p: &Pixels) -> (Box<Hist>, [f32; 2]) {
     (n, share.map(|s| s / count.max(1.0)))
 }
 
+/// The object under the first click, corrected by the others. Also says whether more clicks can correct it,
+/// and whether the system is only now getting ready for that.
+fn object(px: &Pixels, file: u16, clicks: &mut Vec<Click>, layer: bool, selector: &mut Option<Option<Selector>>) -> (Option<Paint>, bool, bool) {
+    let Some(first) = clicks.first().copied() else { return Default::default() };
+    let simple = || retouch::object(px, file, first.0, if layer { retouch::TIGHT } else { retouch::EDGE });
+    // Whole things are removed, not parts of them; there the simpler way comes first.
+    if !layer && let Some(s) = simple() {
+        return (Some(s), false, false);
+    }
+    let more = clicks.len() > 1;
+    let me = selector.get_or_insert_with(|| Selector::start(px));
+    let mut turned: Vec<Click> = clicks.iter().map(|(p, on)| (edit::turned(file, *p), *on)).collect();
+    let mut answer = me.as_mut().map(|s| s.find(&mut turned));
+    if let Some(None) = answer {
+        // A failed helper stays failed, a new one usually works.
+        *me = Selector::start(px);
+        answer = me.as_mut().map(|s| s.find(&mut turned));
+    }
+    *clicks = turned.iter().map(|(p, on)| (edit::unturned(file, *p), *on)).collect();
+    if let Some(None) = answer {
+        *me = None;
+    }
+    let (edge, later) = (if layer { retouch::TIGHT } else { retouch::EDGE }, matches!(answer, Some(Some(Answer::Later))));
+    match answer.flatten() {
+        Some(Answer::Found(o)) if let Some(s) = retouch::selected(&o, px.size, file, edge) => (Some(s), layer, false),
+        // The other way knows nothing about corrections.
+        _ if more => (None, false, later),
+        _ if layer => (simple(), false, later),
+        _ => (None, false, later),
+    }
+}
+
 fn run(i: &Item, target: u32, todo: &Receiver<Order>, send: impl Fn(Msg) -> bool) {
     let target = settings::of(i).reach(target).min(BIGGEST);
     let made = std::panic::catch_unwind(|| {
@@ -483,6 +526,8 @@ fn run(i: &Item, target: u32, todo: &Receiver<Order>, send: impl Fn(Msg) -> bool
     let mut big: Option<Level> = None;
     let mut whole: Option<Job> = None;
     let mut queue: VecDeque<Order> = VecDeque::new();
+    // Starts with the first click; the inner `None` means that it does not work here.
+    let mut selector: Option<Option<Selector>> = None;
     // Did a newer job arrive meanwhile? Then the old one need not be finished.
     let newer = |q: &mut VecDeque<Order>| {
         q.extend(todo.try_iter());
@@ -509,10 +554,11 @@ fn run(i: &Item, target: u32, todo: &Receiver<Order>, send: impl Fn(Msg) -> bool
                 }
                 Order::Pick(l, p) => send(Msg::Picked(Swatch::new(sharp.base().pick(&l, p)))),
                 Order::Neutral(p, raw) => send(Msg::Neutral(sharp.base().neutral(p, raw))),
-                Order::Object(p, layer) => {
-                    let b = sharp.base();
-                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| retouch::object(b.pixels(), b.facts.orientation, p, if layer { retouch::TIGHT } else { retouch::EDGE })));
-                    send(Msg::Object(made.ok().flatten(), layer))
+                Order::Object(mut clicks, layer) => {
+                    let (b, more) = (sharp.base(), clicks.len() > 1);
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| object(b.pixels(), b.facts.orientation, &mut clicks, layer, &mut selector)));
+                    let (found, by_clicks, later) = made.unwrap_or_default();
+                    (!later || send(Msg::Later)) && send(Msg::Object(found, layer, if by_clicks { clicks } else { Vec::new() }, more))
                 }
                 Order::Zone(z) => {
                     let b = sharp.healed();
@@ -531,6 +577,18 @@ fn run(i: &Item, target: u32, todo: &Receiver<Order>, send: impl Fn(Msg) -> bool
                 Order::Upright(s) => {
                     let b = sharp.healed();
                     send(Msg::Upright(upright::upright(b.pixels(), facts.orientation, &s, b.size())))
+                }
+                Order::Frame => {
+                    let b = sharp.healed();
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| frame::subject(&b.pixels().shrunk(1024)))).unwrap_or_default();
+                    let back = |a: Vec<frame::Area>| {
+                        let one = |a: frame::Area| {
+                            let (p, q) = (edit::unturned(facts.orientation, [a[0], a[1]]), edit::unturned(facts.orientation, [a[2], a[3]]));
+                            [p[0].min(q[0]), p[1].min(q[1]), p[0].max(q[0]), p[1].max(q[1])]
+                        };
+                        a.into_iter().map(one).collect()
+                    };
+                    send(Msg::Frame(Subject { people: back(made.people), things: back(made.things) }))
                 }
                 Order::Past => send(Msg::Past(crate::history::of(&i.path, i.kind == decode::Kind::Raw))),
                 Order::Layer(l, s) => send(Msg::Painted(sharp.base().color_mask(&l, &s))),
@@ -643,6 +701,8 @@ impl Editor {
             wet: None,
             carry: None,
             seeking: false,
+            clicks: Vec::new(),
+            found: None,
             zoom: None,
             pan: Vec2::ZERO,
             jump: false,
@@ -854,7 +914,22 @@ impl Editor {
 
     /// Finds the object under a place and removes it, or makes a layer of it.
     pub fn seek(&mut self, p: [f32; 2], layer: bool) {
-        self.seeking = self.jobs.send(Order::Object(p, layer)).is_ok();
+        self.clicks = Vec::new();
+        self.seeking = self.jobs.send(Order::Object(vec![(p, true)], layer)).is_ok();
+    }
+
+    /// The layer selected by clicks that other clicks can still correct.
+    pub fn clicked(&self) -> Option<&Local> {
+        let l = self.layer().filter(|_| !self.clicks.is_empty())?;
+        // After an undo or painting into it the clicks no longer say what it covers.
+        matches!(&l.parts[..], [Part { area: Area::Brush(s), .. }] if s.first() == self.found.as_ref() && s.len() == 1).then_some(l)
+    }
+
+    /// Another click in the selection: adds a place to it or takes it away.
+    pub fn correct(&mut self, p: [f32; 2], add: bool) {
+        let mut all = self.clicks.clone();
+        all.push((p, add));
+        self.seeking = self.jobs.send(Order::Object(all, true)).is_ok();
     }
 
     /// The better fill has just been downloaded: the repairs made here so far use it too.
@@ -992,6 +1067,27 @@ impl Editor {
         let _ = self.jobs.send(Order::Upright(self.look.shape));
     }
 
+    /// Looks for a nicer crop.
+    pub fn suggest_crop(&mut self) {
+        let _ = self.jobs.send(Order::Frame);
+    }
+
+    fn frame(&mut self, s: &Subject) {
+        let Some(p) = &self.photo else { return };
+        let (size, file, shape) = (p.plain(), p.facts.orientation, self.look.shape);
+        let seen = |a: &Vec<frame::Area>| a.iter().map(|a| shape.box_in_view(*a, size, file)).collect();
+        let ratio = self.crop_ratio();
+        match frame::frame(&Subject { people: seen(&s.people), things: seen(&s.things) }, ratio.unwrap_or(1.0), ratio.is_some()) {
+            Some(f) => {
+                if self.tool != Tool::Crop {
+                    self.take(Tool::Crop);
+                }
+                self.set_crop(f);
+            }
+            None => self.news = Some(tr("Nothing better was found, the photo is fine as it is").into()),
+        }
+    }
+
     pub fn layer_from_color(&mut self) {
         if let Some(s) = self.look.colors.get(self.swatch) {
             let _ = self.jobs.send(Order::Layer(self.look.clone(), *s));
@@ -1120,6 +1216,7 @@ impl Editor {
                     (to.rotate, to.persp_h, to.persp_v, to.scale, to.shift) = (s.rotate, s.persp_h, s.persp_v, s.scale, s.shift);
                     self.wish = *to;
                 }
+                Msg::Frame(s) => self.frame(&s),
                 Msg::Past(p) => self.saved = Some(p),
                 Msg::Upright(None) => self.news = Some(tr("There are too few straight lines in the photo").into()),
                 Msg::Neutral(None) => self.news = Some(tr("This place is too bright or too dark, try another gray one").into()),
@@ -1129,10 +1226,28 @@ impl Editor {
                     self.prefs.tab = Tab::Light;
                 }
                 Msg::Painted(None) => self.news = Some(tr("There is too little of this color in the photo").into()),
-                Msg::Object(found, layer) => {
+                Msg::Later => self.news = Some(tr("macOS is downloading a more precise selection, try it again in a while").into()),
+                Msg::Object(found, layer, clicks, more) => {
                     self.seeking = false;
                     match found {
-                        Some(s) if layer => self.add_layer(Area::Brush(Arc::new(vec![s])), tr("Object")),
+                        // Meanwhile another layer may have been chosen.
+                        Some(_) if more && self.clicked().is_none() => {}
+                        Some(s) if more => {
+                            self.found = Some(s.clone());
+                            self.clicks = clicks;
+                            if let Some(l) = self.layer_mut() {
+                                l.parts[0].area = Area::Brush(Arc::new(vec![s]));
+                            }
+                        }
+                        Some(s) if layer => {
+                            self.found = Some(s.clone());
+                            self.add_layer(Area::Brush(Arc::new(vec![s])), tr("Object"));
+                            if !clicks.is_empty() {
+                                // The tool stays, so that the selection can be corrected at once.
+                                (self.tool, self.clicks) = (Tool::Thing, clicks);
+                                self.reveal();
+                            }
+                        }
                         Some(s) => {
                             let all = Arc::make_mut(&mut self.look.spots);
                             all.push(Spot::best(s));
@@ -1529,6 +1644,7 @@ pub fn demo(e: &mut Editor, scene: &str) {
             e.seek([0.5, 0.6], true);
         }
         "crop" => e.take(Tool::Crop),
+        "frame" => e.suggest_crop(),
         "zoom" => e.zoom = Some(1.0),
         "camera" => {
             e.look = Look::default();
@@ -1569,6 +1685,42 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("waited too long");
+    }
+
+    /// PIC=<photo with people> A="x y" B="x y" cargo test clicks_correct -- --ignored; blesk-helper lies next to the test.
+    #[test]
+    #[ignore]
+    fn clicks_correct_the_layer() {
+        let path = std::path::PathBuf::from(std::env::var_os("PIC").unwrap());
+        let size = std::fs::metadata(&path).unwrap().len();
+        let item = crate::scan::make_item(path, size, 1, 1, 1, false).unwrap();
+        let mut e = Editor::new(Arc::new(item), 1600, First::None, &egui::Context::default());
+        let place = |n: &str| <[f32; 2]>::try_from(std::env::var(n).unwrap().split(' ').map(|v| v.parse().unwrap()).collect::<Vec<f32>>()).unwrap();
+        let (a, b) = (place("A"), place("B"));
+        let covers = |e: &Editor, p: [f32; 2]| {
+            let [w, h] = e.photo.unwrap().px.map(|n| n as f32);
+            let k = w.max(h);
+            let l = e.clicked().unwrap();
+            let Area::Brush(s) = &l.parts[0].area else { panic!() };
+            s.iter().flat_map(|s| &s.dabs).any(|d| ((d[0] - p[0]) * w).hypot((d[1] - p[1]) * h) <= d[2] * k)
+        };
+        wait(&mut e, |e| e.after.is_some());
+        e.take(Tool::Thing);
+        e.seek(a, true);
+        wait(&mut e, |e| !e.seeking);
+        assert!(e.tool == Tool::Thing && covers(&e, a) && !covers(&e, b));
+        e.settle();
+        e.correct(b, true);
+        wait(&mut e, |e| !e.seeking);
+        assert!(covers(&e, a) && covers(&e, b) && e.look.locals.len() == 1);
+        e.settle();
+        e.correct(b, false);
+        wait(&mut e, |e| !e.seeking);
+        assert!(covers(&e, a) && !covers(&e, b) && e.look.locals.len() == 1);
+        e.settle();
+        // After an undo the clicks no longer fit, the next one starts a new layer.
+        e.undo();
+        assert!(e.clicked().is_none() && e.look.locals.len() == 1);
     }
 
     #[test]

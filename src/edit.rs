@@ -252,6 +252,15 @@ impl Shape {
         [p[0].min(q[0]), p[1].min(q[1]), p[0].max(q[0]), p[1].max(q[1])]
     }
 
+    /// A box in the unturned photo the way it is seen when cropping.
+    pub fn box_in_view(&self, [l, t, r, b]: [f32; 4], size: [f32; 2], file: u16) -> [f32; 4] {
+        let v = self.around(size);
+        let all = [[l, t], [r, t], [l, b], [r, b]].map(|p| v.to_view(p, size, file));
+        let side = |k: usize| all.iter().fold((f32::MAX, f32::MIN), |(a, z), p| (a.min(p[k]), z.max(p[k])));
+        let (x, y) = (side(0), side(1));
+        [x.0.max(0.0), y.0.max(0.0), x.1.min(1.0), y.1.min(1.0)]
+    }
+
     pub fn with_view(&self, [l, t, r, b]: [f32; 4], size: [f32; 2], file: u16) -> Shape {
         let v = Shape { orientation: 1, ..self.around(size) };
         let o = self.shown(file);

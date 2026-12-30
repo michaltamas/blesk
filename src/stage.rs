@@ -287,7 +287,11 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, area: Rect, meanwhile: Option<(eg
             }
             Tool::Thing => {
                 if let Some(q) = resp.interact_pointer_pos().filter(|q| resp.clicked() && !e.seeking && photo.contains(*q)) {
-                    e.seek(view.at(q), true);
+                    if e.clicked().is_some() {
+                        e.correct(view.at(q), !ui.input(|i| i.modifiers.alt));
+                    } else {
+                        e.seek(view.at(q), true);
+                    }
                 }
                 if resp.hovered() {
                     ui.set_cursor_icon(CursorIcon::Crosshair);
@@ -313,6 +317,7 @@ pub fn show(ui: &mut egui::Ui, e: &mut Editor, area: Rect, meanwhile: Option<(eg
         Tool::Round if e.layer().is_none() => tr("Drag on the photo from the center of the circle"),
         Tool::Remove if e.carry.is_some() => tr("Drag the thing to its new place"),
         Tool::Remove | Tool::Thing if e.seeking => tr("Looking for the object…"),
+        Tool::Thing if e.clicked().is_some() => tr("Click what is missing; with ⌥ click what should not be there"),
         Tool::Thing => tr("Click a person or a thing, a layer only for it is made"),
         Tool::Remove if e.look.spots.is_empty() && e.prefs.object => tr("Click a thing or a person that should disappear"),
         Tool::Remove if e.look.spots.is_empty() => tr("Paint over what should disappear from the photo"),

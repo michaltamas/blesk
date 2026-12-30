@@ -437,6 +437,13 @@ impl App {
         if old.id != new.id && let Some(t) = self.texts.remove(&old.id) {
             self.texts.insert(new.id, t);
         }
+        if old.id != new.id {
+            self.contents.carry(old.id, new.id);
+            self.hazy.carry(old.id, new.id);
+            if let Some(p) = &mut self.people {
+                p.carry(old.id, new.id);
+            }
+        }
         if let Some(p) = self.prints.remove(&old.id) {
             self.prints.insert(new.id, p);
         }

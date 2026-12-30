@@ -1486,6 +1486,9 @@ fn shape_tab(ui: &mut Ui, e: &mut Editor) {
                 e.crop_to_ratio();
             }
         });
+        if ui.button(tr("Suggest a crop")).on_hover_text(tr("Finds what the photo is about and keeps people whole")).clicked() {
+            e.suggest_crop();
+        }
         ui.add_space(3.0);
         let mut angle = e.look.shape.angle;
         slide(ui, tr("Horizon"), &mut angle, [-45.0, 45.0], "°", None);

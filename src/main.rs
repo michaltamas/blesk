@@ -5,6 +5,7 @@ mod bench;
 mod browser;
 mod color;
 mod compare;
+mod content;
 mod decode;
 mod detail;
 mod disk;
@@ -29,11 +30,16 @@ mod thumbs;
 mod actions;
 mod edit;
 mod panel;
+mod people;
 mod pick;
 mod presets;
 mod sky;
 mod stage;
 mod embed;
+mod frame;
+mod helper;
+mod select;
+mod smudge;
 mod settings;
 mod editor;
 mod export;
@@ -79,6 +85,9 @@ struct Args {
     import: Option<PathBuf>,
     similar: bool,
     eyes: bool,
+    best: bool,
+    hazy: bool,
+    content: bool,
     compare: Option<usize>,
 }
 
@@ -90,6 +99,9 @@ fn args() -> Args {
         match x.to_str() {
             Some("--similar") => a.similar = true,
             Some("--eyes") => a.eyes = true,
+            Some("--best") => a.best = true,
+            Some("--hazy") => a.hazy = true,
+            Some("--content") => a.content = true,
             Some("--compare") => a.compare = text().and_then(|v| v.parse().ok()),
             Some("--import") => a.import = it.next().map(PathBuf::from),
             Some("--screenshot") => a.screenshot = it.next().map(PathBuf::from),
@@ -222,6 +234,13 @@ fn main() -> eframe::Result {
             app.tree.focused = a.tree;
             app.set.similar |= a.similar || a.eyes;
             app.set.eyes |= a.eyes;
+            app.set.content |= a.content || a.best;
+            if a.best {
+                app.filter = app::Filter::Best;
+            }
+            if a.hazy {
+                app.filter = app::Filter::Hazy;
+            }
             app.demo_compare = a.compare;
             app.demo_stars = checking && a.stars;
             app.demo_pick = checking && a.pick;

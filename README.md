@@ -11,13 +11,18 @@ A fast photo browser for macOS, RAW files included. *Blesk* is Slovak for "light
 - **RAW + JPG as one photo.** Files with the same name are shown, rated, renamed and deleted together. Can be turned off.
 - **Quick culling.** `P` keeps, `X` rejects, `1`–`5` give stars and `6`–`9` color labels that Lightroom reads too. Rejected photos can be cleared away at once.
 - **Import from a card.** Copies photos and videos into folders by date, at the same time to a second disk as a backup. Every copy is read back and compared with the original. Nothing is overwritten and the card is never changed.
-- **Finding photos.** The search looks through names, keywords, descriptions, cameras and lenses. `W` writes keywords and a description to one or more photos, other programs read them too.
+- **Finding photos.** The search looks through names, keywords, descriptions, cameras, lenses and names of subfolders, in one folder or in everything below it. `W` writes keywords and a description to one or more photos, other programs read them too.
+- **Search by content.** Finds a waterfall, a dog or a sign with a text even without keywords. Every photo is looked at once, in the background. Off by default.
+- **People.** Puts photos of the same person together, a click shows them all and you can give them names. Needs macOS 27, off by default, and everything found can be deleted with one click.
+- **Best photos.** Offers the nicest shots of a folder, only a few from every place. Needs macOS 15. It is a help, not a judge: it is unfair to night photos.
+- **Smudge or haze.** Finds photos taken through a dirty lens, a window or fog. Needs macOS 27.
+- **Suggested keywords.** `W` can suggest keywords by the photo, on macOS 27 with Apple Intelligence a description too (in English or German).
 - **Map.** Pins where the photos were taken; the list shows only those from the visible part.
 - **Videos.** MP4, MOV and M4V stand among the photos and play in place.
-- **Similar shots and comparison.** Bursts and repeated shots are joined together, `C` shows up to four of them side by side with a common zoom. Off by default, so it costs nothing until you turn it on. Shots where somebody has closed eyes can be marked as well.
+- **Similar shots and comparison.** Bursts and repeated shots are joined together, `C` shows up to four of them side by side with a common zoom. Off by default, so it costs nothing until you turn it on. Shots where somebody has closed eyes can be marked as well. When there are people in them, the comparison also counts how their faces came out.
 - **Removing and moving things.** Paint over a thing or click it and Blesk fills the place from its surroundings, on your Mac and without any cloud. A thing can also be moved elsewhere or duplicated. Selecting by a click needs macOS 14. For larger things you can download a better fill (217 MB, once), the [LaMa](https://github.com/advimman/lama) model that then runs without the internet.
 - **Focus point.** `F` shows where the camera focused (Sony, Canon, Nikon, Fujifilm RAF) together with the sharp places.
-- **Editing that can always be taken back.** Light, color, curves, crop, sharpening, noise reduction, film grain, layers with masks and retouching. `A` adjusts the light automatically, white balance can be set automatically too, one click straightens leaning buildings. Blesk makes a layer for the sky, the subject, the background, or for a person or a thing you click (macOS 14). The picture itself is never rewritten, only its settings are saved: for RAW files to an XMP file next to the photo, for JPG, TIFF, DNG and PNG into the metadata of the file.
+- **Editing that can always be taken back.** Light, color, curves, crop, sharpening, noise reduction, film grain, layers with masks and retouching. `A` adjusts the light automatically, white balance can be set automatically too, one click straightens leaning buildings. Blesk can suggest a crop that keeps people whole. Blesk makes a layer for the sky, the subject, the background, or for a person or a thing you click (macOS 14). On macOS 27 other clicks add to the selection and `⌥` clicks take away from it; the system downloads a model for that when you use it for the first time. The picture itself is never rewritten, only its settings are saved: for RAW files to an XMP file next to the photo, for JPG, TIFF, DNG and PNG into the metadata of the file.
 - **Colors from the camera.** One click gives a RAW the colors and light of the picture the camera made itself, your edits go on top of them. One photo or many at once.
 - **Film looks.** `.cube` files put into the folder with presets, with adjustable strength. Looks made for F-Log, F-Log2 and S-Log3 recordings work on photos too.
 - **Presets, versions and history.** Save a look and put it on other photos, Lightroom presets work too. One photo can have several versions, and every earlier state can be returned to.
@@ -46,6 +51,8 @@ cd blesk
 sh package/build.sh
 ditto target/Blesk-app /Applications/Blesk.app
 ```
+
+People and suggested descriptions need Xcode 27 when building, without it Blesk is built without them.
 
 To run it without installing:
 
@@ -80,6 +87,7 @@ Press `?` in the app for the whole list.
 ## Good to know
 
 - Blesk connects to the internet only in three cases: once a day it looks on GitHub whether there is a newer version (can be turned off in the settings), an open map loads its pictures from Apple, and the better fill is downloaded when you ask for it. Photos never leave your Mac.
+- Finding what is in the photos, people and descriptions uses only what macOS has built in, nothing is sent anywhere.
 - A disk without Trash (some network disks) deletes permanently. Blesk always asks first, unless you tick “Don't ask again until I quit Blesk”. Such files can't be returned.
 - Keep and reject marks are stored only in Blesk, other programs don't see them.
 - Masks that Lightroom selected by AI or by color are not drawn, but they stay in the photo's settings.

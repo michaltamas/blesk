@@ -1,14 +1,18 @@
 //! Keywords and descriptions: written with the photo the way Lightroom and other programs do it, and searched.
 
 use crate::app::App;
+use crate::content::{self, Ask, Content};
 use crate::decode::Meta;
-use crate::kit;
+use crate::{kit, mac};
 use crate::lang::{self, tr, trf};
 use crate::scan::{Item, fold};
 use crate::settings::{self, Change, Settings};
 use eframe::egui;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 /// The window for one or more photos.
 pub struct Form {
@@ -20,6 +24,82 @@ pub struct Form {
     /// The photos have different descriptions; an empty field leaves them alone.
     mixed: bool,
     fresh: bool,
+    /// Suggestions being made and those that have arrived.
+    asked: Option<Receiver<Ideas>>,
+    ideas: Ideas,
+}
+
+/// Suggested keywords and a description.
+#[derive(Default)]
+struct Ideas {
+    words: Vec<String>,
+    caption: Option<String>,
+}
+
+/// Keywords from what the system sees at once, then a description by the language model of macOS 27.
+fn think(items: &[Arc<Item>], tell: &dyn Fn(Ideas)) {
+    let mut words: Vec<String> = Vec::new();
+    let add = |all: &mut Vec<String>, new: Vec<String>| {
+        for w in new {
+            if !all.iter().any(|o| fold(o) == fold(&w)) {
+                all.push(w);
+            }
+        }
+    };
+    let mut first = None;
+    for i in items.iter().take(6) {
+        let Some(px) = content::picture(i) else { continue };
+        add(&mut words, content::keywords(&Content::see(&px)));
+        first.get_or_insert((px, i));
+    }
+    tell(Ideas { words: words.clone(), caption: None });
+    let [_] = items else { return };
+    let (Some((px, i)), Some(helper)) = (first, crate::people::helper()) else { return };
+    let file = std::env::temp_dir().join(format!("blesk-describe-{}-{:016x}.jpg", std::process::id(), i.id));
+    let way = mac::Way { kind: "public.jpeg", quality: 0.85, srgb: true, data: false, place: false };
+    if mac::save_as(&px.shrunk(1024), &i.path, &file, &way) {
+        // The model does not know Slovak or Czech; English words are translated by the dictionary.
+        let german = lang::now() == lang::Lang::De;
+        let known = german || lang::now() == lang::Lang::En;
+        let answer = describe(helper, if german { "German" } else { "English" }, &file);
+        let more = answer.lines().filter_map(|l| l.strip_prefix("#K\t")).filter_map(|w| if known { Some(w.to_owned()) } else { content::translated(w) });
+        add(&mut words, more.collect());
+        let caption = answer.lines().find_map(|l| l.strip_prefix("#C\t")).filter(|c| !c.is_empty()).map(str::to_owned);
+        tell(Ideas { words, caption });
+    }
+    let _ = std::fs::remove_file(&file);
+}
+
+/// What the helper wrote; empty when it did not answer in time.
+fn describe(helper: &Path, language: &str, picture: &Path) -> String {
+    use std::process::{Command, Stdio};
+    let run = Command::new(helper).args(["describe", language]).arg(picture).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+    let Ok(mut run) = run else { return String::new() };
+    let start = Instant::now();
+    // The answer is a few lines, it fits into the pipe whole.
+    while matches!(run.try_wait(), Ok(None)) {
+        if start.elapsed() > Duration::from_secs(40) {
+            let _ = run.kill();
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    run.wait_with_output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+}
+
+impl Form {
+    fn suggest(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        self.asked = Some(rx);
+        let (items, ctx) = (self.items.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            think(&items, &|i| {
+                let _ = tx.send(i);
+                ctx.request_repaint();
+            });
+            drop(tx);
+            ctx.request_repaint();
+        });
+    }
 }
 
 fn split(text: &str) -> Vec<String> {
@@ -45,16 +125,44 @@ pub fn searchable(s: &Settings) -> Option<String> {
     (!s.words.is_empty() || !s.caption.is_empty()).then(|| fold(&format!("{} {}", s.words.join(" "), s.caption)))
 }
 
+/// Subfolders of the open folder with their names ready for searching: "rome 2023" finds photos from 2023/Rome.
+pub fn places<'a>(words: &[Ask], items: &'a [Arc<Item>], root: &Path) -> HashMap<&'a Path, String> {
+    let mut out = HashMap::new();
+    if !words.is_empty() {
+        let mut last = None;
+        for p in items.iter().filter_map(|i| i.path.parent()) {
+            // Photos of one folder follow each other.
+            if last != Some(p) {
+                last = Some(p);
+                out.entry(p).or_insert_with(|| p.strip_prefix(root).map(|p| fold(&p.to_string_lossy())).unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
 /// Does the photo match all the words? `texts` are keywords and descriptions, `meta` the camera and the lens.
-pub fn hit(words: &[String], i: &Item, texts: &HashMap<u64, String>, meta: &HashMap<u64, Meta>) -> bool {
+pub fn hit(
+    words: &[Ask],
+    i: &Item,
+    texts: &HashMap<u64, String>,
+    meta: &HashMap<u64, Meta>,
+    contents: &HashMap<u64, Content>,
+    places: &HashMap<&Path, String>,
+) -> bool {
     if words.is_empty() {
         return true;
     }
     let text = texts.get(&i.id).map_or("", String::as_str);
+    let place = i.path.parent().and_then(|p| places.get(p)).map_or("", String::as_str);
     let more = meta.get(&i.id).and_then(|m| m.more.as_deref());
+    let content = contents.get(&i.id);
     // Names of cameras are plain letters, only their case matters.
     let gear = more.map(|m| format!("{} {}", m.camera, m.lens).to_lowercase()).unwrap_or_default();
-    words.iter().all(|w| i.fold.contains(w) || text.contains(w) || gear.contains(w))
+    words.iter().all(|a| {
+        let w = &a.word;
+        i.fold.contains(w) || text.contains(w) || place.contains(w) || gear.contains(w) || content.is_some_and(|c| c.hit(a))
+    })
 }
 
 impl App {
@@ -64,12 +172,31 @@ impl App {
         let common: Vec<String> = first.words.iter().filter(|w| all.iter().all(|s| s.words.contains(w))).cloned().collect();
         let mixed = all.iter().any(|s| s.caption != first.caption);
         let caption = if mixed { String::new() } else { first.caption.clone() };
-        self.wording = Some(Form { items, text: common.join(", "), caption: caption.clone(), before: (common, caption), mixed, fresh: true });
+        self.wording = Some(Form { items, text: common.join(", "), caption: caption.clone(), before: (common, caption), mixed, fresh: true, asked: None, ideas: Ideas::default() });
+    }
+
+    /// Suggestions are being made; only the check screenshot waits for it.
+    pub fn suggesting(&self) -> bool {
+        self.wording.as_ref().is_some_and(|f| f.asked.is_some())
+    }
+
+    pub fn demo_ideas(&mut self, ctx: &egui::Context, item: Arc<Item>) {
+        self.ask_words(vec![item]);
+        if let Some(f) = &mut self.wording {
+            f.suggest(ctx);
+        }
     }
 
     pub fn words_window(&mut self, ctx: &egui::Context) {
         let Some(mut f) = self.wording.take() else { return };
         let (mut go, mut stop) = (false, false);
+        if let Some(r) = &f.asked {
+            match r.try_recv() {
+                Ok(i) => f.ideas = i,
+                Err(TryRecvError::Disconnected) => f.asked = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         let modal = egui::Modal::new(egui::Id::unique("words")).show(ctx, |ui| {
             ui.set_width(440.0);
             let title = match &f.items[..] {
@@ -95,10 +222,31 @@ impl App {
                     }
                 });
             }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if f.asked.is_some() {
+                    ui.spinner();
+                }
+                let ask = ui.add_enabled(f.asked.is_none(), egui::Button::new(tr("Suggest by the photo")));
+                if ask.on_hover_text(tr("Keywords and a description of what is in the photo, found out on this Mac. Click those you want to use.")).clicked() {
+                    f.suggest(ctx);
+                }
+                for w in f.ideas.words.iter().filter(|w| !now.iter().any(|n| fold(n) == fold(w))).take(16) {
+                    if ui.small_button(egui::RichText::new(format!("+ {w}")).color(kit::ACCENT)).clicked() {
+                        f.text = now.iter().chain([w]).cloned().collect::<Vec<_>>().join(", ");
+                    }
+                }
+            });
             ui.add_space(8.0);
             ui.label(tr("Description"));
             let hint = if f.mixed { tr("The photos have different descriptions, they stay unless you write a new one") } else { "" };
             ui.add(egui::TextEdit::multiline(&mut f.caption).desired_rows(3).desired_width(f32::INFINITY).hint_text(hint));
+            if let Some(c) = f.ideas.caption.clone().filter(|c| *c != f.caption) {
+                let b = egui::Button::new(egui::RichText::new(format!("+ {c}")).size(12.0).color(kit::ACCENT)).wrap();
+                if ui.add(b).on_hover_text(tr("Uses this description")).clicked() {
+                    f.caption = c;
+                }
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 go |= ui.button(tr("Save")).clicked();
@@ -184,13 +332,19 @@ mod tests {
 
     #[test]
     fn search_looks_everywhere() {
-        let i = crate::scan::make_item("/x/DSC1.arw".into(), 1, 1, 1, 1, false).unwrap();
+        let i = crate::scan::make_item("/x/2023/Rím/DSC1.arw".into(), 1, 1, 1, 1, false).unwrap();
         let s = Settings { words: Arc::new(list("Vysoké Tatry")), caption: "Ráno".into(), ..Settings::default() };
         let texts = HashMap::from([(i.id, searchable(&s).unwrap())]);
         let more = crate::raw::More { camera: "ILCE-7RM3".into(), lens: "FE 85mm F1.8".into(), place: None };
         let meta = HashMap::from([(i.id, Meta { more: Some(Arc::new(more)), ..Meta::default() })]);
-        let find = |t: &str| hit(&fold(t).split_whitespace().map(str::to_owned).collect::<Vec<_>>(), &i, &texts, &meta);
+        let i = Arc::new(i);
+        let items = [i.clone()];
+        let find = |t: &str| {
+            let words = crate::content::asked(t, false);
+            hit(&words, &i, &texts, &meta, &HashMap::new(), &places(&words, &items, Path::new("/x")))
+        };
         assert!(find("tatry 85mm") && find("dsc1") && find("ráno ilce") && find(""));
+        assert!(find("rim 2023 dsc1") && !find("rim 2024") && !find("x "), "names of subfolders, not of what is above");
         assert!(!find("tatry 35mm"));
         assert!(searchable(&Settings::default()).is_none());
     }

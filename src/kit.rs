@@ -131,6 +131,7 @@ pub enum Icon {
     FlipUp,
     Gear,
     Pin,
+    Person,
 }
 
 pub fn paint_icon(p: &Painter, r: Rect, icon: Icon, c: Color32) {
@@ -175,6 +176,14 @@ pub fn paint_icon(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             p.circle_stroke(o, 7.0, st);
             line(vec![at(0.0, -0.5), at(0.0, 3.8)]);
             p.circle_filled(at(0.0, -3.2), 1.1, c);
+        }
+        Icon::Person => {
+            p.circle_stroke(at(0.0, -3.4), 3.2, st);
+            let arc = (0..=16).map(|i| {
+                let (s, c) = (std::f32::consts::PI * (1.0 + i as f32 / 16.0)).sin_cos();
+                at(c * 6.4, 7.0 + s * 5.6)
+            });
+            line(arc.chain([at(-6.4, 7.0)]).collect());
         }
         Icon::Pin => {
             let arc = (0..=20).map(|i| {

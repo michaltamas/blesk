@@ -16,10 +16,20 @@ use std::sync::Arc;
 
 /// Thumbnails are also prepared this many points above and below the screen.
 pub const AHEAD: f32 = 400.0;
+const CONTENT: &str = crate::lang::mark("Finds a waterfall, a dog or a sign with a text even without keywords. Blesk looks at every photo once, in the background and only on this Mac.");
 const GAP: f32 = 10.0;
 const LABEL: f32 = 24.0;
 const ROW: f32 = 30.0;
 const HEAD: f32 = 26.0;
+
+/// Can this Mac choose photos this way?
+fn works(f: Filter) -> bool {
+    match f {
+        Filter::Best => crate::mac::system_version() >= 15,
+        Filter::Hazy => crate::mac::system_version() >= 27 && crate::people::helper().is_some(),
+        _ => true,
+    }
+}
 
 impl App {
     pub fn show_browser(&mut self, ui: &mut egui::Ui) {
@@ -31,6 +41,7 @@ impl App {
             self.controls(ui);
         });
         self.offer_bar(ui);
+        self.search_bar(ui);
         Panel::bottom("status")
             .frame(Frame::new().fill(PANEL).inner_margin(Margin::symmetric(12, 5)))
             .show(ui, |ui| self.status_bar(ui));
@@ -40,6 +51,7 @@ impl App {
             .size_range(150.0..=520.0)
             .frame(Frame::new().fill(PANEL).inner_margin(Margin { top: 6, ..Margin::ZERO }))
             .show(ui, |ui| self.show_tree(ui));
+        self.people_panel(ui);
         self.map_panel(ui);
         egui::CentralPanel::no_frame().frame(Frame::new().fill(BG)).show(ui, |ui| {
             if self.view.is_empty() && self.shown_folders.is_empty() {
@@ -87,6 +99,38 @@ impl App {
                     }
                     _ => {}
                 });
+            });
+        });
+    }
+
+    /// The search goes only through the open folder; this offers what is below it.
+    fn search_bar(&mut self, ui: &mut egui::Ui) {
+        let typing = ui.ctx().text_edit_focused();
+        if self.search.trim().is_empty() {
+            // Not while typing, the search may be only rewritten.
+            if self.deep_search && !typing {
+                (self.deep, self.deep_search) = (false, false);
+                self.rescan();
+            }
+            return;
+        }
+        let below = !self.deep && !self.folders.is_empty();
+        let look = !self.set.content && (below || self.view.is_empty());
+        if !below && !look && !self.deep_search {
+            return;
+        }
+        let frame = Frame::new().fill(HOVER).inner_margin(Margin::symmetric(12, 5));
+        Panel::top("search").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let t = if self.deep { tr("Searching in this folder and everything below it") } else { tr("Searching only in this folder") };
+                ui.label(egui::RichText::new(t).color(WEAK));
+                if below && ui.button(tr("Search in subfolders too")).on_hover_text(tr("Shows matching photos from all nested folders. When you clear the search, everything returns as it was.")).clicked() {
+                    (self.deep, self.deep_search) = (true, true);
+                    self.rescan();
+                }
+                if look && ui.button(tr("Search by what is in the photos too")).on_hover_text(tr(CONTENT)).clicked() {
+                    self.show_contents(true);
+                }
             });
         });
     }
@@ -213,6 +257,10 @@ impl App {
             {
                 self.show_eyes(eyes);
             }
+            let mut content = self.set.content;
+            if ui.checkbox(&mut content, tr("Search by what is in the photos")).on_hover_text(tr(CONTENT)).changed() {
+                self.show_contents(content);
+            }
             ui.separator();
             for (l, name) in Lang::ALL {
                 if ui.selectable_label(self.set.lang == l, name).clicked() {
@@ -236,6 +284,9 @@ impl App {
                 }
                 if icon_button(ui, Icon::Pin, tr("Map of places where the photos were taken"), self.map.is_some(), true).clicked() {
                     self.toggle_map();
+                }
+                if crate::people::helper().is_some() && icon_button(ui, Icon::Person, tr("People in the photos"), self.people.is_some(), true).clicked() {
+                    self.toggle_people();
                 }
             });
             ui.add_space(6.0);
@@ -272,7 +323,7 @@ impl App {
             let mut filter = self.filter;
             let now = Filter::ALL.iter().find(|f| f.0 == filter).map_or("", |f| tr(f.1));
             egui::ComboBox::from_id_salt("filter").selected_text(now).width(110.0).height(420.0).show_ui(ui, |ui| {
-                for (f, label) in Filter::ALL {
+                for (f, label) in Filter::ALL.into_iter().filter(|f| works(f.0)) {
                     ui.selectable_value(&mut filter, f, tr(label));
                 }
             });
@@ -280,6 +331,9 @@ impl App {
                 self.filter = filter;
                 if filter == Filter::Similar && !self.set.similar {
                     self.show_similar(true);
+                }
+                if filter == Filter::Best && !self.set.content {
+                    self.show_contents(true);
                 }
                 self.reset_scroll = true;
                 self.refresh();
@@ -312,6 +366,7 @@ impl App {
                 .on_hover_text(tr("Shows photos from all nested folders at once"))
                 .changed()
             {
+                self.deep_search = false;
                 self.rescan();
             }
             if ui
@@ -319,6 +374,7 @@ impl App {
                 .on_hover_text(tr("A RAW and a JPG with the same name are shown, rated, renamed and deleted together"))
                 .changed()
             {
+                self.look_again();
                 self.refresh();
             }
 
@@ -391,6 +447,9 @@ impl App {
                 } else {
                     ""
                 };
+                let left = self.contents.left() + self.hazy.left;
+                let looking = if busy.is_empty() && left > 0 { trf("Looking at what is in the photos, {} left", &[&left]) } else { String::new() };
+                let busy = if looking.is_empty() { busy } else { &looking };
                 if !busy.is_empty() {
                     ui.label(egui::RichText::new(busy).size(12.0).color(ACCENT));
                 } else if let Some(i) = self.selected.and_then(|s| self.photo(s)) {
@@ -410,6 +469,10 @@ impl App {
             tr("No photo matches your search.")
         } else if self.map.is_some() {
             tr("No photo from this part of the map.")
+        } else if self.filter == Filter::Best && self.contents.busy() {
+            tr("Choosing the best photos…")
+        } else if self.filter == Filter::Hazy && self.hazy.busy() {
+            tr("Looking for smudges and haze…")
         } else if self.filter == Filter::Similar && self.comparing_shots() {
             tr("Looking for similar shots…")
         } else if self.items.is_empty() {
@@ -478,10 +541,12 @@ impl App {
                 let chosen = self.chosen(i);
                 let near = i.checked_sub(folders).and_then(|k| self.groups.get(&self.view[k].id)).copied();
                 if let Some(g) = near {
-                    // Neighbors from one group stand on a common strip.
-                    let r = Rect::from_min_size(min - vec2(GAP * 0.5, 2.0), vec2(step_x, step_y - 5.0));
-                    let tone = if g.group % 2 == 0 { Color32::from_rgb(38, 46, 58) } else { Color32::from_rgb(52, 46, 38) };
-                    p.rect_filled(r, 0.0, tone);
+                    // Neighbors from one group stand in a common frame. It stays open where the group goes on in another row.
+                    let r = Rect::from_min_size(min - vec2(GAP * 0.5, 3.0), vec2(step_x, step_y - 4.0));
+                    let same = |k: Option<usize>| k.and_then(|k| self.view.get(k)).and_then(|i| self.groups.get(&i.id)).is_some_and(|o| o.group == g.group);
+                    let k = i - folders;
+                    let (starts, ends) = (!same(k.checked_sub(1)), !same(Some(k + 1)));
+                    group_frame(&p, r, group_color(g.group), starts, ends);
                 }
                 if chosen {
                     p.rect_filled(whole, 5.0, PICKED);
@@ -508,9 +573,9 @@ impl App {
                         badge(&p, pic.shrink(4.0), self.pairs.get(&item.id).map(|j| j.ext.as_str()));
                     }
                     if let Some(g) = near.filter(|_| cell >= 90.0) {
-                        let b = Rect::from_min_size(pic.right_bottom() - vec2(38.0, 20.0), vec2(34.0, 16.0));
-                        p.rect_filled(b, 3.0, Color32::from_black_alpha(165));
-                        p.text(b.center(), Align2::CENTER_CENTER, format!("{}/{}", g.at + 1, g.of), kit::font(10.5), TEXT);
+                        let b = Rect::from_min_size(pic.right_bottom() - vec2(42.0, 22.0), vec2(38.0, 18.0));
+                        p.rect_filled(b, 4.0, group_color(g.group));
+                        p.text(b.center(), Align2::CENTER_CENTER, format!("{}/{}", g.at + 1, g.of), kit::font(12.0), Color32::from_gray(16));
                         if self.shut.contains(&item.id) {
                             closed_eye(&p, b.translate(vec2(-26.0, 0.0)).with_max_x(b.left() - 4.0));
                         }
@@ -941,6 +1006,23 @@ pub fn scroll_target(top: f32, h: f32, content: f32, (y, step): (f32, f32), cent
         y + step + 6.0 - h
     };
     Some(to.min(content - h).max(0.0))
+}
+
+/// Two colors take turns, so that neighboring groups can be told apart.
+fn group_color(n: u32) -> Color32 {
+    if n % 2 == 0 { Color32::from_rgb(88, 178, 212) } else { Color32::from_rgb(178, 146, 236) }
+}
+
+fn group_frame(p: &egui::Painter, r: Rect, c: Color32, starts: bool, ends: bool) {
+    let round = |on: bool| if on { 7 } else { 0 };
+    let corners = egui::CornerRadius { nw: round(starts), sw: round(starts), ne: round(ends), se: round(ends) };
+    p.rect_filled(r, corners, BG.lerp_to_gamma(c, 0.2));
+    // The open side is drawn outside of the visible part.
+    let whole = Rect::from_x_y_ranges(
+        if starts { r.left() } else { r.left() - 20.0 }..=if ends { r.right() } else { r.right() + 20.0 },
+        r.y_range(),
+    );
+    p.with_clip_rect(r.intersect(p.clip_rect())).rect_stroke(whole, corners, Stroke::new(2.0, c), StrokeKind::Inside);
 }
 
 /// Dates and sizes are usually searched from the newest and the largest.

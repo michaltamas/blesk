@@ -1,0 +1,417 @@
+# What Vision recognizes: its name | more English words | Slovak | Czech | German. The first word is offered as a keyword.
+adult||dospelý,dospelí|dospělý,dospělí|Erwachsene,Erwachsener
+aircraft|plane|lietadlo|letadlo|Flugzeug
+airplane|plane|lietadlo|letadlo|Flugzeug
+airport||letisko|letiště|Flughafen
+airshow||letecký deň|letecký den|Flugschau
+alley||ulička|ulička|Gasse
+amusement_park||zábavný park,lunapark|zábavní park,lunapark|Freizeitpark
+animal||zviera,zvieratá|zvíře,zvířata|Tier,Tiere
+apple||jablko|jablko|Apfel,Äpfel
+aquarium||akvárium|akvárium|Aquarium
+arch||oblúk|oblouk|Bogen
+armchair||kreslo|křeslo|Sessel
+art||umenie|umění|Kunst
+athletics||atletika|atletika|Leichtathletik
+aurora|northern lights|polárna žiara|polární záře|Polarlicht
+automobile|car|auto,autá,automobil|auto,auta,automobil|Auto,Autos,Wagen
+baby||bábätko,dieťa|miminko,dítě|Baby
+backpack||batoh|batoh|Rucksack
+baked_goods||pečivo|pečivo|Gebäck
+balcony||balkón|balkon|Balkon
+ball||lopta|míč|Ball
+ballet||balet|balet|Ballett
+balloon||balón|balón|Luftballon
+balloon_hotair||teplovzdušný balón|horkovzdušný balón|Heißluftballon
+banana||banán|banán|Banane
+bar||bar|bar|Bar
+barn||stodola|stodola|Scheune
+baseball||bejzbal|baseball|Baseball
+basketball||basketbal|basketbal|Basketball
+bathroom_room||kúpeľňa|koupelna|Badezimmer
+beach||pláž|pláž|Strand
+bear||medveď|medvěd|Bär
+bed||posteľ|postel|Bett
+bedroom||spálňa|ložnice|Schlafzimmer
+bee||včela|včela|Biene
+beer||pivo|pivo|Bier
+bell||zvon|zvon|Glocke
+belltower||zvonica|zvonice|Glockenturm
+bench||lavička|lavička|Bank
+bicycle|bike|bicykel,kolo|kolo,jízdní kolo|Fahrrad
+bird||vták,vtáky|pták,ptáci|Vogel,Vögel
+birthday_cake||narodeninová torta|narozeninový dort|Geburtstagstorte
+blossom||kvet,kvety|květ,květy|Blüte
+blue_sky||modrá obloha|modrá obloha|blauer Himmel
+boat||čln,loď|loďka,člun|Boot
+boathouse||lodenica|loděnice|Bootshaus
+bonsai||bonsaj|bonsaj|Bonsai
+book||kniha|kniha|Buch,Bücher
+bookshelf||knižnica,polica|knihovna,police|Bücherregal
+bottle||fľaša|láhev|Flasche
+bouquet||kytica|kytice|Blumenstrauß
+bowling||bowling|bowling|Bowling
+boxing||box|box|Boxen
+branch||konár,vetva|větev|Ast,Zweig
+bread||chlieb|chléb|Brot
+brick||tehla|cihla|Ziegel
+bride||nevesta|nevěsta|Braut
+bridesmaid||družička|družička|Brautjungfer
+bridge||most,mosty|most,mosty|Brücke
+building||budova,dom|budova,dům|Gebäude
+bus||autobus|autobus|Bus
+butterfly||motýľ|motýl|Schmetterling
+cableway||lanovka|lanovka|Seilbahn
+cactus||kaktus|kaktus|Kaktus
+cake||torta,koláč|dort,koláč|Kuchen,Torte
+camel||ťava|velbloud|Kamel
+camera||fotoaparát|fotoaparát|Kamera
+camping||kempovanie|kempování|Camping
+candle||sviečka|svíčka|Kerze
+canoe||kanoe|kánoe|Kanu
+canyon||kaňon|kaňon|Schlucht
+carnival||karneval|karneval|Karneval
+carousel||kolotoč|kolotoč|Karussell
+castle||hrad,zámok|hrad,zámek|Burg,Schloss
+cat|kitty|mačka,mačky|kočka,kočky|Katze
+adult_cat|kitty|mačka,mačky|kočka,kočky|Katze
+cave||jaskyňa|jeskyně|Höhle
+celebration|party|oslava|oslava|Feier
+ceremony||obrad|obřad|Zeremonie
+chair||stolička|židle|Stuhl
+chairlift||sedačková lanovka|sedačková lanovka|Sessellift
+chandelier||luster|lustr|Kronleuchter
+cheese||syr|sýr|Käse
+chess||šach|šachy|Schach
+child|kid,children,kids|dieťa,deti|dítě,děti|Kind,Kinder
+chimney||komín|komín|Schornstein
+chocolate||čokoláda|čokoláda|Schokolade
+christmas_decoration||vianočná výzdoba,vianoce|vánoční výzdoba,vánoce|Weihnachtsdeko,Weihnachten
+christmas_tree||vianočný stromček,vianoce|vánoční stromek,vánoce|Weihnachtsbaum,Weihnachten
+circus||cirkus|cirkus|Zirkus
+cityscape|city|mesto,mestá|město,města|Stadt
+classroom||trieda|třída|Klassenzimmer
+cliff||útes,skaly|útes,skály|Klippe
+clock||hodiny|hodiny|Uhr
+clock_tower||hodinová veža|hodinová věž|Uhrturm
+clothing||oblečenie|oblečení|Kleidung
+cloudy|clouds|oblaky,zamračené,mraky|mraky,zataženo,oblaka|Wolken,bewölkt
+cocktail||koktail|koktejl|Cocktail
+coffee||káva|káva|Kaffee
+computer||počítač|počítač|Computer
+concert||koncert|koncert|Konzert
+conference||konferencia|konference|Konferenz
+convertible||kabriolet|kabriolet|Cabrio
+coral_reef||koralový útes|korálový útes|Korallenriff
+costume||kostým|kostým|Kostüm
+cow||krava,kravy|kráva,krávy|Kuh,Kühe
+creek||potok|potok|Bach
+crosswalk||priechod|přechod|Zebrastreifen
+crowd||dav,ľudia|dav,lidé|Menschenmenge
+cruise_ship||výletná loď|výletní loď|Kreuzfahrtschiff
+cup||šálka,hrnček|šálek,hrnek|Tasse
+cycling||cyklistika|cyklistika|Radfahren
+dam||priehrada|přehrada|Staudamm
+dancing||tanec|tanec|Tanz
+decorative_plant||izbová rastlina|pokojová rostlina|Zimmerpflanze
+deer||jeleň,srna|jelen,srna|Hirsch,Reh
+desert||púšť|poušť|Wüste
+dessert||dezert,zákusok|dezert,zákusek|Nachtisch
+dirt_road||poľná cesta|polní cesta|Feldweg
+diving||potápanie|potápění|Tauchen
+dock||mólo|molo|Steg
+document||dokument|dokument|Dokument
+dog|puppy|pes,psy,psík|pes,psi,pejsek|Hund,Hunde
+canine|dog|pes,psy|pes,psi|Hund
+doll||bábika|panenka|Puppe
+dolphin||delfín|delfín|Delfin
+dome||kupola|kopule|Kuppel
+donkey||osol|osel|Esel
+door||dvere|dveře|Tür
+dragonfly||vážka|vážka|Libelle
+drink||nápoj,pitie|nápoj,pití|Getränk
+drone_machine||dron|dron|Drohne
+drum||bubon|buben|Trommel
+eagle||orol|orel|Adler
+easter_egg||veľkonočné vajíčko|velikonoční vajíčko|Osterei
+egg||vajce|vejce|Ei
+elephant||slon|slon|Elefant
+eyeglasses|glasses|okuliare|brýle|Brille
+fairground||púť,jarmok|pouť,jarmark|Jahrmarkt
+farm||farma|farma|Bauernhof
+fence||plot|plot|Zaun
+ferris_wheel||ruské kolo|ruské kolo|Riesenrad
+fire||oheň|oheň|Feuer
+fireplace||krb|krb|Kamin
+firetruck||hasičské auto|hasičské auto|Feuerwehrauto
+fireworks||ohňostroj|ohňostroj|Feuerwerk
+fish||ryba,ryby|ryba,ryby|Fisch
+fishing||rybolov,rybárčenie|rybaření|Angeln
+flag||vlajka|vlajka|Flagge
+flame||plameň|plamen|Flamme
+flamingo||plameniak|plameňák|Flamingo
+flower|flowers|kvet,kvety,kvetina|květina,květ,květy|Blume,Blumen
+flower_arrangement||kytica,kvety|květiny,kytice|Blumengesteck
+foliage||lístie|listí|Laub
+food||jedlo|jídlo|Essen
+football||americký futbal|americký fotbal|American Football
+footwear|shoes|topánky,obuv|boty,obuv|Schuhe
+forest|woods|les,lesy|les,lesy|Wald
+formula_one_car|f1|formula|formule|Formel 1
+fountain||fontána|fontána,kašna|Brunnen
+fox||líška|liška|Fuchs
+frog||žaba|žába|Frosch
+fruit||ovocie|ovoce|Obst
+furniture||nábytok|nábytek|Möbel
+games||hry|hry|Spiele
+garage||garáž|garáž|Garage
+garden||záhrada|zahrada|Garten
+gazebo||altánok|altán|Pavillon
+gift||darček|dárek|Geschenk
+giraffe||žirafa|žirafa|Giraffe
+glacier||ľadovec|ledovec|Gletscher
+goat||koza|koza|Ziege
+golf||golf|golf|Golf
+graduation||promócie|promoce|Abschlussfeier
+graffiti||graffiti|graffiti|Graffiti
+grand_prix||veľká cena,preteky|velká cena,závody|Grand Prix
+grape||hrozno|hrozny|Trauben
+grass||tráva|tráva|Gras
+grave||hrob|hrob|Grab
+greenhouse||skleník|skleník|Gewächshaus
+grill||gril|gril|Grill
+groom||ženích|ženich|Bräutigam
+guitar||gitara|kytara|Gitarre
+gull||čajka|racek|Möwe
+gymnastics||gymnastika|gymnastika|Turnen
+hamburger|burger|hamburger|hamburger|Hamburger
+harbour|harbor,port|prístav|přístav|Hafen
+hat||klobúk|klobouk|Hut
+hedgehog||ježko|ježek|Igel
+helicopter||vrtuľník|vrtulník|Hubschrauber
+hiking||turistika|turistika|Wandern
+hill||kopec,vrch|kopec,vrch|Hügel
+hockey||hokej|hokej|Hockey
+horse||kôň,kone|kůň,koně|Pferd,Pferde
+hospital||nemocnica|nemocnice|Krankenhaus
+house_single|house|dom,domy|dům,domy|Haus
+hunting||poľovačka|lov|Jagd
+ice||ľad|led|Eis
+ice_cream||zmrzlina|zmrzlina|Eis,Eiscreme
+ice_skating||korčuľovanie|bruslení|Eislaufen
+insect||hmyz|hmyz|Insekt
+interior_room|indoor|interiér,izba|interiér,pokoj|Innenraum
+interior_shop|shop|obchod|obchod|Geschäft
+island||ostrov|ostrov|Insel
+jacket||bunda|bunda|Jacke
+jeans||džínsy|džíny|Jeans
+jeep||džíp|džíp|Jeep
+jellyfish||medúza|medúza|Qualle
+jewelry||šperk,šperky|šperk,šperky|Schmuck
+jungle||džungľa|džungle|Dschungel
+kayak||kajak|kajak|Kajak
+kitchen_room|kitchen|kuchyňa|kuchyně|Küche
+kite||šarkan|drak|Drachen
+kitten||mačiatko|kotě|Kätzchen
+lake||jazero|jezero|See
+lamp||lampa|lampa|Lampe
+lamppost||pouličná lampa|pouliční lampa|Straßenlaterne
+land||krajina|krajina|Landschaft
+lantern||lampáš|lucerna|Laterne
+laptop||notebook|notebook|Laptop
+library||knižnica|knihovna|Bibliothek
+license_plate||evidenčné číslo,espézetka|registrační značka|Kennzeichen
+light||svetlo|světlo|Licht
+lighthouse||maják|maják|Leuchtturm
+lightning||blesk|blesk|Blitz
+lion||lev|lev|Löwe
+living_room||obývačka|obývák|Wohnzimmer
+lizard||jašterica|ještěrka|Eidechse
+map||mapa|mapa|Karte
+martial_arts||bojové umenie|bojové umění|Kampfsport
+mask||maska|maska|Maske
+meat||mäso|maso|Fleisch
+megalith||megalit|megalit|Megalith
+military_uniform||uniforma|uniforma|Uniform
+money||peniaze|peníze|Geld
+monument||pamätník,pomník|památník,pomník|Denkmal
+moon||mesiac|měsíc|Mond
+motocross||motokros|motokros|Motocross
+motorcycle|motorbike|motorka,motocykel|motorka,motocykl|Motorrad
+motorhome|camper|karavan,obytné auto|karavan,obytný vůz|Wohnmobil
+motorsport|racing|motoršport,preteky|motorsport,závody|Motorsport
+mountain|mountains|hory,hora,vrch|hory,hora|Berge,Berg
+museum||múzeum|muzeum|Museum
+mushroom||huba,huby|houba,houby|Pilz,Pilze
+music||hudba|hudba|Musik
+musical_instrument||hudobný nástroj|hudební nástroj|Musikinstrument
+nest||hniezdo|hnízdo|Nest
+newspaper||noviny|noviny|Zeitung
+night_sky|night,stars|nočná obloha,noc|noční obloha,noc|Nachthimmel,Nacht
+nightclub||klub|klub|Nachtclub
+obelisk||obelisk|obelisk|Obelisk
+ocean|sea|more,oceán|moře,oceán|Meer,Ozean
+orchard||sad|sad|Obstgarten
+orchestra||orchester|orchestr|Orchester
+orchid||orchidea|orchidej|Orchidee
+outdoor|outside|vonku,exteriér|venku,exteriér|draußen
+owl||sova|sova|Eule
+painting||obraz,maľba|obraz,malba|Gemälde
+palm_tree|palm|palma,palmy|palma,palmy|Palme,Palmen
+parachute||padák|padák|Fallschirm
+parade||sprievod|průvod|Umzug
+park||park|park|Park
+parking_lot||parkovisko|parkoviště|Parkplatz
+parrot||papagáj|papoušek|Papagei
+pasta||cestoviny|těstoviny|Nudeln
+path||chodník,cestička|cestička,pěšina|Weg
+patio|terrace|terasa|terasa|Terrasse
+peacock||páv|páv|Pfau
+penguin||tučniak|tučňák|Pinguin
+people|person,persons|ľudia,človek|lidé,člověk|Menschen,Mensch,Leute
+performance||vystúpenie|vystoupení|Auftritt
+phone||telefón|telefon|Telefon
+piano||klavír|klavír|Klavier
+pier||mólo|molo|Pier
+pig||prasa|prase|Schwein
+pigeon||holub|holub|Taube
+pizza||pizza|pizza|Pizza
+plant|plants|rastlina|rostlina|Pflanze
+playground||ihrisko|hřiště|Spielplatz
+police_car||policajné auto|policejní auto|Polizeiauto
+pool||bazén|bazén|Schwimmbad
+printed_page||tlač,strana|tisk,stránka|Druckseite
+puppet||bábka|loutka|Marionette
+pumpkin||tekvica|dýně|Kürbis
+pyramid||pyramída|pyramida|Pyramide
+rabbit||králik|králík|Kaninchen
+railroad||železnica,koľajnice|železnice,koleje|Eisenbahn
+rainbow||dúha|duha|Regenbogen
+receipt||účtenka,bloček|účtenka|Kassenbon
+red_wine||červené víno|červené víno|Rotwein
+restaurant||reštaurácia|restaurace|Restaurant
+rice_field||ryžové pole|rýžové pole|Reisfeld
+river||rieka,rieky|řeka,řeky|Fluss
+road||cesta|cesta,silnice|Straße
+rock_climbing||lezenie|lezení|Klettern
+rocks|rock|skaly,kamene|skály,kameny|Felsen
+rollercoaster||horská dráha|horská dráha|Achterbahn
+roof||strecha|střecha|Dach
+rose||ruža,ruže|růže|Rose,Rosen
+ruins||zrúcanina,ruiny|zřícenina,ruiny|Ruine
+sailboat||plachetnica|plachetnice|Segelboot
+salad||šalát|salát|Salat
+sand||piesok|písek|Sand
+sand_dune||duna,duny|duna,duny|Düne
+sandcastle||hrad z piesku|hrad z písku|Sandburg
+screenshot||snímka obrazovky|snímek obrazovky|Bildschirmfoto
+scooter||skúter|skútr|Roller
+seafood||morské plody|mořské plody|Meeresfrüchte
+seashell||mušľa|mušle|Muschel
+sheep||ovca,ovce|ovce|Schaf,Schafe
+shore|coast|pobrežie,breh|pobřeží,břeh|Ufer,Küste
+shrub|bush|krík|keř|Strauch
+sidewalk||chodník|chodník|Gehweg
+sign||nápis,značka|nápis,značka|Schild
+billboards|billboard|billboard,reklama|billboard,reklama|Werbetafel
+singer||spevák|zpěvák|Sänger
+skateboarding||skejtbord|skateboard|Skateboard
+skiing||lyžovanie,lyže|lyžování,lyže|Skifahren
+sky||obloha,nebo|obloha,nebe|Himmel
+skydiving||zoskok padákom|seskok padákem|Fallschirmspringen
+skyscraper||mrakodrap|mrakodrap|Wolkenkratzer
+sled||sane|sáně|Schlitten
+smoothie||smoothie|smoothie|Smoothie
+snail||slimák|šnek|Schnecke
+snake||had|had|Schlange
+snow||sneh|sníh|Schnee
+snowboarding||snoubord|snowboard|Snowboard
+snowman||snehuliak|sněhulák|Schneemann
+soccer||futbal|fotbal|Fußball
+sofa|couch|gauč,pohovka|gauč,pohovka|Sofa
+soup||polievka|polévka|Suppe
+speedboat||motorový čln|motorový člun|Motorboot
+spider||pavúk|pavouk|Spinne
+spiderweb||pavučina|pavučina|Spinnennetz
+sport||šport|sport|Sport
+sportscar||športové auto|sportovní auto|Sportwagen
+squirrel||veverička|veverka|Eichhörnchen
+stadium||štadión|stadion|Stadion
+stained_glass||vitráž|vitráž|Buntglas
+stairs||schody|schody|Treppe
+starfish||hviezdica|hvězdice|Seestern
+statue||socha,sochy|socha,sochy|Statue
+storefront|shop|výklad,obchod|výloha,obchod|Schaufenster
+stork||bocian|čáp|Storch
+storm||búrka|bouřka|Sturm
+street||ulica,ulice|ulice|Straße
+street_sign||dopravná značka|dopravní značka|Straßenschild
+streetcar|tram|električka|tramvaj|Straßenbahn
+strawberry||jahoda,jahody|jahoda,jahody|Erdbeere
+suit||oblek|oblek|Anzug
+sun||slnko|slunce|Sonne
+sunflower||slnečnica|slunečnice|Sonnenblume
+sunglasses||slnečné okuliare|sluneční brýle|Sonnenbrille
+sunset_sunrise|sunset,sunrise|západ slnka,východ slnka|západ slunce,východ slunce|Sonnenuntergang,Sonnenaufgang
+surfing||surfovanie|surfování|Surfen
+sushi||suši|sushi|Sushi
+swan||labuť|labuť|Schwan
+swimming||plávanie|plavání|Schwimmen
+swimsuit||plavky|plavky|Badeanzug
+table||stôl|stůl|Tisch
+tattoo||tetovanie|tetování|Tattoo
+tea_drink|tea|čaj|čaj|Tee
+television|tv|televízor|televize|Fernseher
+tennis||tenis|tenis|Tennis
+tent||stan|stan|Zelt
+theater||divadlo|divadlo|Theater
+thunderstorm||búrka|bouřka|Gewitter
+tiger||tiger|tygr|Tiger
+tomato||paradajka|rajče|Tomate
+tower||veža|věž|Turm
+toy||hračka|hračka|Spielzeug
+tractor||traktor|traktor|Traktor
+traffic_light||semafor|semafor|Ampel
+trail||chodník,trasa|stezka|Pfad
+train|railway|vlak,vlaky|vlak,vlaky|Zug
+train_real|train|vlak,vlaky|vlak,vlaky|Zug
+train_station||stanica|nádraží|Bahnhof
+tramway|tram|električka|tramvaj|Straßenbahn
+tree|trees|strom,stromy|strom,stromy|Baum,Bäume
+truck||nákladné auto,kamión|nákladní auto,kamion|Lastwagen
+tulip||tulipán|tulipán|Tulpe
+tunnel||tunel|tunel|Tunnel
+turtle||korytnačka|želva|Schildkröte
+umbrella||dáždnik,slnečník|deštník,slunečník|Regenschirm,Sonnenschirm
+underwater||pod vodou|pod vodou|unter Wasser
+van||dodávka|dodávka|Lieferwagen
+vase||váza|váza|Vase
+vegetable||zelenina|zelenina|Gemüse
+vegetation||zeleň|zeleň|Vegetation
+vehicle||vozidlo,auto|vozidlo,auto|Fahrzeug
+vineyard||vinohrad,vinica|vinice|Weinberg
+violin||husle|housle|Geige
+volcano||sopka|sopka|Vulkan
+volleyball||volejbal|volejbal|Volleyball
+watch||hodinky|hodinky|Armbanduhr
+water||voda|voda|Wasser
+water_body|water|voda|voda|Gewässer
+waterfall||vodopád,vodopády|vodopád,vodopády|Wasserfall
+watermelon||melón|meloun|Wassermelone
+watermill||vodný mlyn|vodní mlýn|Wassermühle
+waterways|canal|kanál,vodný tok|kanál,vodní tok|Kanal
+wedding||svadba|svatba|Hochzeit
+wedding_cake||svadobná torta|svatební dort|Hochzeitstorte
+wedding_dress||svadobné šaty|svatební šaty|Brautkleid
+whale||veľryba|velryba|Wal
+wheat||obilie|obilí|Weizen
+wheel||koleso|kolo|Rad
+white_wine||biele víno|bílé víno|Weißwein
+wind_turbine||veterná turbína|větrná elektrárna|Windrad
+windmill||veterný mlyn|větrný mlýn|Windmühle
+window||okno,okná|okno,okna|Fenster
+wine||víno|víno|Wein
+yacht||jachta|jachta|Jacht
+yoga||joga|jóga|Yoga
+zebra||zebra|zebra|Zebra
+zoo||zoo|zoo|Zoo

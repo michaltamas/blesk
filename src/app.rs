@@ -8,7 +8,7 @@ use crate::loader::Loader;
 use crate::pick::{self, Step};
 use crate::similar::{self, Place, Print};
 use crate::rating::{Flag, Mark, Ratings, Stars};
-use crate::scan::{Folder, Item, Msg, Scanner, fold, hash, natural};
+use crate::scan::{Folder, Item, Msg, Scanner, hash, natural};
 use crate::saver::Saver;
 use crate::settings;
 use crate::thumbs::Thumbs;
@@ -69,10 +69,14 @@ pub enum Filter {
     Label(u8),
     Similar,
     Video,
+    /// The best ones by the system's judgement, varied.
+    Best,
+    /// Taken through a dirty lens, a window or fog.
+    Hazy,
 }
 
 impl Filter {
-    pub const ALL: [(Filter, &'static str); 13] = [
+    pub const ALL: [(Filter, &'static str); 15] = [
         (Filter::All, mark("All photos")),
         (Filter::Raw, mark("RAW only")),
         (Filter::Other, mark("No RAW")),
@@ -86,6 +90,8 @@ impl Filter {
         (Filter::Label(4), mark("Blue label")),
         (Filter::Label(5), mark("Purple label")),
         (Filter::Similar, mark("Similar shots")),
+        (Filter::Best, mark("Best photos")),
+        (Filter::Hazy, mark("Smudge or haze")),
     ];
 }
 
@@ -108,6 +114,10 @@ pub struct Settings {
     pub similar: bool,
     /// Mark similar shots where somebody has closed eyes.
     pub eyes: bool,
+    /// Look for faces when the panel with people is open.
+    pub people: bool,
+    /// Search by what is in the photos.
+    pub content: bool,
     /// Develop RAWs with the learned models of macOS when zoomed in the editor and when saving copies.
     pub learned: bool,
     /// Look for new versions once a day; when it was the last time and which version is not wanted.
@@ -133,7 +143,7 @@ pub enum Offer {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { grid: true, thumb: 160.0, sort: Sort::Name, desc: false, strip: 128.0, folder: None, asked: false, lang: Lang::En, pair: true, hold: false, similar: false, eyes: false, learned: true, updates: true, checked: 0, skipped: String::new(),
+        Self { grid: true, thumb: 160.0, sort: Sort::Name, desc: false, strip: 128.0, folder: None, asked: false, lang: Lang::En, pair: true, hold: false, similar: false, eyes: false, content: false, people: false, learned: true, updates: true, checked: 0, skipped: String::new(),
             import_to: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Pictures"),
             import_backup: None,
             import_twice: false,
@@ -177,6 +187,8 @@ impl Settings {
                 "hold" => s.hold = v == "1",
                 "similar" => s.similar = v == "1",
                 "eyes" => s.eyes = v == "1",
+                "people" => s.people = v == "1",
+                "content" => s.content = v == "1",
                 "learned" => s.learned = v == "1",
                 "updates" => s.updates = v == "1",
                 "checked" => s.checked = v.parse().unwrap_or(0),
@@ -200,7 +212,7 @@ impl Settings {
         let folder = self.folder.as_deref().and_then(Path::to_str).unwrap_or_default();
         let path = |p: &Path| p.to_str().filter(|t| !t.contains('\n')).map(str::to_owned);
         let mut more = format!("updates={}\nchecked={}\nskipped={}\n", self.updates as u8, self.checked, self.skipped);
-        more += &format!("similar={}\neyes={}\nlearned={}\nimport-twice={}\nimport-layout={}\n", self.similar as u8, self.eyes as u8, self.learned as u8, self.import_twice as u8, self.import_layout.code());
+        more += &format!("similar={}\neyes={}\ncontent={}\npeople={}\nlearned={}\nimport-twice={}\nimport-layout={}\n", self.similar as u8, self.eyes as u8, self.content as u8, self.people as u8, self.learned as u8, self.import_twice as u8, self.import_layout.code());
         for (k, p) in [("import-to", Some(&self.import_to)), ("import-backup", self.import_backup.as_ref())] {
             if let Some(t) = p.and_then(|p| path(p)) {
                 more += &format!("{k}={t}\n");
@@ -222,7 +234,7 @@ impl Settings {
 }
 
 /// Background threads that find out one fact about every photo in the folder.
-struct Indexer<T> {
+pub struct Indexer<T> {
     inbox: Receiver<Vec<T>>,
     stop: Arc<AtomicBool>,
 }
@@ -235,7 +247,7 @@ impl<T> Drop for Indexer<T> {
 
 impl<T> Indexer<T> {
     /// What has arrived and whether it is the end.
-    fn take(&self) -> (Vec<T>, bool) {
+    pub fn take(&self) -> (Vec<T>, bool) {
         let mut got = Vec::new();
         loop {
             match self.inbox.try_recv() {
@@ -251,23 +263,35 @@ fn index<T: Send + 'static>(
     ctx: egui::Context,
     read: fn(&Arc<Item>) -> Option<T>,
 ) -> Indexer<T> {
+    index_as(items, ctx, read, false)
+}
+
+/// For long work nobody is waiting for: few threads that give way to everything else.
+pub fn index_calmly<T: Send + 'static>(items: Vec<Arc<Item>>, ctx: egui::Context, read: fn(&Arc<Item>) -> Option<T>) -> Indexer<T> {
+    index_as(items, ctx, read, true)
+}
+
+fn index_as<T: Send + 'static>(items: Vec<Arc<Item>>, ctx: egui::Context, read: fn(&Arc<Item>) -> Option<T>, calm: bool) -> Indexer<T> {
     let (tx, inbox) = channel();
     let stop = Arc::new(AtomicBool::new(false));
     let items = Arc::new(items);
     let at = Arc::new(AtomicUsize::new(0));
     // Only a few threads from the network, more would slow an older NAS down.
-    let threads = if items.iter().any(|i| i.remote) { 4 } else { thumbs::workers() };
+    let threads = if calm { 3 } else if items.iter().any(|i| i.remote) { 4 } else { thumbs::workers() };
     for _ in 0..threads {
         let (items, at, tx, stop, ctx) =
             (items.clone(), at.clone(), tx.clone(), stop.clone(), ctx.clone());
         std::thread::spawn(move || {
-            const STEP: usize = 32;
+            if calm {
+                crate::mac::give_way();
+            }
+            let step = if calm { 8 } else { 32 };
             loop {
-                let from = at.fetch_add(STEP, Atomic::Relaxed);
+                let from = at.fetch_add(step, Atomic::Relaxed);
                 if from >= items.len() || stop.load(Atomic::Relaxed) {
                     return;
                 }
-                let part = items[from..(from + STEP).min(items.len())]
+                let part = items[from..(from + step).min(items.len())]
                     .iter()
                     // Nothing more is read after leaving the folder.
                     .take_while(|_| !stop.load(Atomic::Relaxed))
@@ -335,6 +359,11 @@ pub struct App {
     pub texts: HashMap<u64, String>,
     pub words_here: Vec<String>,
     pub wording: Option<crate::words::Form>,
+    pub contents: crate::content::Contents,
+    pub hazy: crate::smudge::Hazy,
+    pub people: Option<crate::people::View>,
+    /// Subfolders are shown only because of the search.
+    pub deep_search: bool,
     pub saver: Saver,
     /// Tiny versions of photos for finding similar ones, and the groups found.
     pub prints: HashMap<u64, Arc<Print>>,
@@ -518,6 +547,10 @@ impl App {
             view: Vec::new(),
             shown_folders: Vec::new(),
             search: String::new(),
+            contents: Default::default(),
+            hazy: Default::default(),
+            people: None,
+            deep_search: false,
             filter: Filter::All,
             selected: None,
             picked: HashSet::new(),
@@ -584,6 +617,10 @@ impl App {
     }
 
     fn load(&mut self, path: PathBuf) {
+        if std::mem::take(&mut self.deep_search) {
+            self.deep = false;
+        }
+        self.look_again();
         if path != self.folder {
             self.steps.clear();
             self.find = None;
@@ -609,6 +646,15 @@ impl App {
         self.set.folder = Some(self.folder.clone());
         self.tree.reveal(&self.folder, &self.scanner);
         self.rescan();
+    }
+
+    /// Other photos are shown than those that were looked at.
+    pub fn look_again(&mut self) {
+        self.contents.again();
+        self.hazy.again();
+        if let Some(p) = &mut self.people {
+            p.again();
+        }
     }
 
     pub fn rescan(&mut self) {
@@ -658,6 +704,7 @@ impl App {
                     }
                     self.scanning = !done;
                     (self.indexed, self.indexed_more, self.printed) = (false, false, false);
+                    self.look_again();
                     if ok && done {
                         self.thumbs.forgive();
                         self.loader.forgive();
@@ -696,6 +743,11 @@ impl App {
                         match w.as_str() {
                             "words" => self.ask_words(some),
                             "map" => self.toggle_map(),
+                            "ideas" => some.into_iter().take(1).for_each(|i| self.demo_ideas(ctx, i)),
+                            "people" => {
+                                self.set.people = true;
+                                self.toggle_people();
+                            }
                             _ => self.ask_export(some, None),
                         }
                     }
@@ -748,7 +800,7 @@ impl App {
                 self.regroup = true;
             }
             // The order does not change under one's hands while reading, it is sorted once at the end.
-            if ended && (self.sorted_by_meta() || (self.needs_more() && self.viewer.is_none())) {
+            if ended && (self.sorted_by_meta() || self.filter == Filter::Best || (self.needs_more() && self.viewer.is_none())) {
                 self.refresh();
             }
         }
@@ -774,6 +826,9 @@ impl App {
         }
         self.find_similar(ctx);
         self.find_closed(ctx);
+        self.read_contents(ctx);
+        self.read_hazy(ctx);
+        self.find_people(ctx);
         self.thumbs.poll(ctx);
         self.loader.poll(ctx);
     }
@@ -935,7 +990,7 @@ impl App {
     }
 
     fn needs_meta(&self) -> bool {
-        !self.set.grid || self.sorted_by_meta() || self.set.similar || self.needs_more()
+        !self.set.grid || self.sorted_by_meta() || self.set.similar || self.filter == Filter::Best || self.needs_more()
     }
 
     /// Camera, lens and place are read only when someone searches by them.
@@ -972,6 +1027,14 @@ impl App {
         self.view.get(index.checked_sub(self.shown_folders.len())?)
     }
 
+    /// The best photos of what is open; rejected ones never belong to them.
+    fn best(&self, behind: &HashSet<u64>) -> HashSet<u64> {
+        let when = |i: &Item| self.meta.get(&i.id).and_then(|m| similar::seconds(m.taken.as_deref()?)).unwrap_or(i.modified);
+        let rated = |i: &Arc<Item>| Some((i.id, when(i), self.contents.score(i.id)?));
+        let all = self.items.iter().filter(|i| !behind.contains(&i.id) && self.ratings.flag(&i.path) != Flag::Rejected);
+        crate::content::best(all.filter_map(rated).collect())
+    }
+
     /// Recomputes the shown list and keeps the selection.
     pub fn refresh(&mut self) {
         let keep = self.selected.and_then(|s| self.photo(s)).map(|i| i.id);
@@ -979,8 +1042,8 @@ impl App {
             self.selected.and_then(|s| self.shown_folders.get(s)).map(|f| f.path.clone());
         let viewed = self.viewer.as_ref().and_then(|v| self.view.get(v.index)).map(|i| i.id);
 
-        let words: Vec<String> = fold(&self.search).split_whitespace().map(str::to_owned).collect();
-        let hit = |s: &str| words.iter().all(|w| s.contains(w));
+        let words = crate::content::asked(&self.search, self.set.content);
+        let hit = |s: &str| words.iter().all(|w| s.contains(&w.word));
         // A pair is one photo, except when only one kind of file should be shown.
         let pair = self.set.pair && !matches!(self.filter, Filter::Raw | Filter::Other);
         self.pairs = if pair { pick::pairs(&self.items) } else { HashMap::new() };
@@ -991,6 +1054,8 @@ impl App {
             Filter::All if self.stars == Stars::Any => self.folders.iter().filter(|f| hit(&f.fold)).cloned().collect(),
             _ => Vec::new(),
         };
+        let places = crate::words::places(&words, &self.items, &self.folder);
+        let best = if self.filter == Filter::Best { self.best(&behind) } else { HashSet::new() };
         self.view = self
             .items
             .iter()
@@ -1004,9 +1069,12 @@ impl App {
                 Filter::Label(n) => self.label_of(i) == n,
                 Filter::Video => i.kind == Kind::Video,
                 Filter::Similar => self.groups.contains_key(&i.id),
+                Filter::Best => best.contains(&i.id),
+                Filter::Hazy => self.hazy.holds(i.id),
             })
+            .filter(|i| self.people.as_ref().is_none_or(|p| p.holds(i)))
             .filter(|i| self.map.as_ref().is_none_or(|m| m.holds(i, &self.meta)))
-            .filter(|i| !behind.contains(&i.id) && crate::words::hit(&words, i, &self.texts, &self.meta) && self.stars.hit(self.stars_of(i)))
+            .filter(|i| !behind.contains(&i.id) && crate::words::hit(&words, i, &self.texts, &self.meta, &self.contents.all, &places) && self.stars.hit(self.stars_of(i)))
             .cloned()
             .collect();
         order(&mut self.view, self.set.sort, self.set.desc, &self.meta, &self.ratings, self.seed);
@@ -1252,7 +1320,7 @@ impl eframe::App for App {
             let sharp = || self.view.get(v.index).and_then(|i| self.loader.slot(i.id)).is_some_and(|s| s.sharp);
             v.mark.is_none() || self.marks.is_some() && sharp()
         });
-        let ready = marked && self.viewer.as_ref().is_none_or(Viewer::drawn) && !self.comparing_shots() && !self.watching() && self.demo_compare.is_none() && !self.measuring;
+        let ready = marked && self.viewer.as_ref().is_none_or(Viewer::drawn) && !self.comparing_shots() && !self.watching() && !self.finding_people() && !self.suggesting() && !(self.set.content && self.contents.busy()) && !(self.filter == Filter::Hazy && self.hazy.busy()) && self.demo_compare.is_none() && !self.measuring;
         if let Some(s) = &mut self.shot {
             s.tick(&ctx, ready);
         }
@@ -1262,6 +1330,9 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         if let Some(j) = self.job.take() {
             j.end();
+        }
+        if self.people.take().is_some() {
+            crate::people::clean_up();
         }
         self.saver.finish();
     }
@@ -1428,6 +1499,38 @@ mod tests {
         assert_eq!((shown(&app), app.fullscreen), (None, Some(false)));
         app.open_path(samples.join("Mountains"));
         assert!(app.folder.ends_with("Mountains") && app.viewer.is_none());
+    }
+
+    #[test]
+    fn search_goes_below_and_returns() {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Settings::default(), samples.clone(), None);
+        app.keep_settings = true;
+        let wait = |app: &mut App| {
+            for _ in 0..300 {
+                app.poll(&ctx);
+                if !app.scanning {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        wait(&mut app);
+        let here = app.view.len();
+        app.search = "mountains".into();
+        app.refresh();
+        assert_eq!((app.view.len(), app.shown_folders.len()), (0, 1), "only the folder itself");
+        (app.deep, app.deep_search) = (true, true);
+        app.rescan();
+        wait(&mut app);
+        assert!(!app.view.is_empty() && app.view.iter().all(|i| i.path.parent().unwrap().ends_with("Mountains")));
+        app.search.clear();
+        app.refresh();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.show_browser(ui));
+        wait(&mut app);
+        assert!(!app.deep && !app.deep_search);
+        assert_eq!(app.view.len(), here, "everything is as it was");
     }
 
     /// With mouse and keys like a person: painting, eraser, undo, removal, saving and deleting.
@@ -1694,6 +1797,8 @@ mod tests {
             hold: true,
             similar: true,
             eyes: true,
+            content: true,
+            people: true,
             learned: false,
             updates: false,
             checked: 77,

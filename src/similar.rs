@@ -79,7 +79,7 @@ impl Print {
 }
 
 /// "2024:05:01 12:33:10" as seconds; only differences matter.
-fn seconds(taken: &str) -> Option<i64> {
+pub fn seconds(taken: &str) -> Option<i64> {
     let n: Vec<i64> = taken.split([':', ' ', '.']).take(6).map(|x| x.parse().ok()).collect::<Option<_>>()?;
     let [y, m, d, h, min, s] = n[..] else { return None };
     if y < 1980 {
@@ -186,6 +186,8 @@ pub struct Seen {
     /// Sharpness around the eyes; zero when there are none.
     pub eyes: f32,
     pub faces: Vec<Look>,
+    /// How well the main faces came out, together; zero when the system can't tell.
+    pub quality: f32,
 }
 
 /// Below this the eyes are closed or look down.
@@ -210,8 +212,17 @@ pub fn see(px: &Pixels) -> Seen {
     Seen {
         sharp: sharpness(px),
         eyes: if eyes.is_empty() { 0.0 } else { eyes.iter().sum::<f32>() / eyes.len() as f32 },
+        // The system looks for faces once more, so it is asked only when there are some.
+        quality: if faces.is_empty() { 0.0 } else { quality(px, top) },
         faces: faces.into_iter().map(|f| f.0).collect(),
     }
+}
+
+/// The sum for the main faces: a shot where somebody turned away must not win by having fewer of them.
+fn quality(px: &Pixels, top: f32) -> f32 {
+    let k = px.size[0] as f32 / px.size[0].max(px.size[1]) as f32;
+    let all = crate::mac::face_quality(px).unwrap_or_default();
+    all.iter().filter(|(a, _)| (a[2] - a[0]) * k > top * 0.6).map(|f| f.1).sum()
 }
 
 /// Faces large enough to tell something about their eyes, and boxes of the eyes.
@@ -261,7 +272,8 @@ pub fn closed(group: &[(u64, &Seen)]) -> HashSet<u64> {
     group.iter().filter(|g| g.1.faces.iter().any(|f| shut(g.0, f))).map(|g| g.0).collect()
 }
 
-/// The clearly best shot: open eyes go first, then sharpness, on the eyes when every shot has them.
+/// The clearly best shot: open eyes go first, then how well the faces came out, then sharpness, on the eyes when
+/// every shot has them.
 /// Also says whether faces took part in it.
 pub fn best(group: &[(u64, &Seen)]) -> Option<(u64, bool)> {
     let shut = closed(group);
@@ -270,6 +282,17 @@ pub fn best(group: &[(u64, &Seen)]) -> Option<(u64, bool)> {
     match open[..] {
         // All the others have closed eyes.
         [one] if group.len() > 1 => Some((one.0, true)),
+        _ if eyes && open.iter().all(|g| g.1.quality > 0.0) => {
+            // A blurred face is no good however nicely it smiles; faces that came out alike are told apart by sharpness.
+            let most = open.iter().map(|g| g.1.eyes).fold(0.0, f32::max);
+            let clear: Vec<_> = open.iter().filter(|g| g.1.eyes >= most * 0.6).collect();
+            let top = clear.iter().map(|g| g.1.quality).fold(0.0, f32::max);
+            let good: Vec<_> = clear.iter().filter(|g| g.1.quality >= top * 0.9).collect();
+            match good[..] {
+                [one] => Some((one.0, true)),
+                _ => sharpest(good.iter().map(|g| (g.0, g.1.eyes))).map(|id| (id, true)),
+            }
+        }
         _ => sharpest(open.iter().map(|g| (g.0, if eyes { g.1.eyes } else { g.1.sharp }))).map(|id| (id, eyes || !shut.is_empty())),
     }
 }
@@ -397,7 +420,7 @@ mod tests {
     #[test]
     fn closed_eyes_need_a_better_shot() {
         let one = |x: f32, open: f32| Look { at: [x, 0.3], wide: 0.1, open };
-        let shot = |faces: &[Look], eyes: f32| Seen { sharp: 5.0, eyes, faces: faces.to_vec() };
+        let shot = |faces: &[Look], eyes: f32| Seen { sharp: 5.0, eyes, faces: faces.to_vec(), quality: 0.0 };
         let (a, b, c) = (shot(&[one(0.3, 0.05), one(0.7, 0.3)], 9.0), shot(&[one(0.32, 0.25), one(0.7, 0.3)], 6.0), shot(&[one(0.3, 0.24), one(0.71, 0.28)], 7.0));
         let all = [(1, &a), (2, &b), (3, &c)];
         assert_eq!(closed(&all), HashSet::from([1]));
@@ -406,9 +429,30 @@ mod tests {
         // Someone with narrow eyes, or a face elsewhere.
         assert!(closed(&[(1, &a), (2, &shot(&[one(0.3, 0.09)], 1.0))]).is_empty());
         assert!(closed(&[(1, &a), (2, &shot(&[one(0.6, 0.3)], 1.0))]).is_empty());
+        // Nicer faces win over slightly sharper ones, not over a blurred shot.
+        let nice = |eyes: f32, quality: f32| Seen { quality, ..shot(&[one(0.3, 0.25)], eyes) };
+        let (x, y, z) = (nice(9.0, 0.35), nice(7.0, 0.6), nice(3.0, 0.8));
+        assert_eq!(best(&[(1, &x), (2, &y), (3, &z)]), Some((2, true)));
+        assert_eq!(best(&[(1, &nice(9.0, 0.58)), (2, &y)]), Some((1, true)));
         // Without faces it is the plain sharpness.
         let (d, e) = (Seen { sharp: 9.0, ..Seen::default() }, Seen { sharp: 5.0, ..Seen::default() });
         assert_eq!((best(&[(1, &d), (2, &e)]), best(&[(1, &d)]), best(&[])), (Some((1, false)), None, None));
+    }
+
+    /// PICS=<folder> cargo test best_of_real -- --ignored --nocapture: takes the photos by five. Only reads.
+    #[test]
+    #[ignore]
+    fn best_of_real_shots() {
+        let l = crate::scan::list(std::path::Path::new(&std::env::var_os("PICS").unwrap())).unwrap();
+        let mut items = l.items;
+        items.sort_by(|a, b| natural(&a.fold, &b.fold));
+        for g in items.chunks(5) {
+            let seen: Vec<_> = g.iter().filter_map(|i| Some((i.id, i.name.clone(), see(&crate::decode::system(i, 3000, None, &|| true)?.px)))).collect();
+            let t = std::time::Instant::now();
+            let best = best(&seen.iter().map(|s| (s.0, &s.2)).collect::<Vec<_>>());
+            seen.iter().for_each(|s| println!("{} faces {} eyes {:.1} quality {:.2}{}", s.1, s.2.faces.len(), s.2.eyes, s.2.quality, if best.is_some_and(|b| b.0 == s.0) { " BEST" } else { "" }));
+            println!("{:?}", t.elapsed());
+        }
     }
 
     /// Which shots of real groups get marked; the same variables as below.

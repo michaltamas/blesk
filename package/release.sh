@@ -15,6 +15,8 @@ trap 'rm -rf "$STAGE"' EXIT
 APP="$STAGE/dmg/Blesk.app"
 mkdir "$STAGE/dmg"
 ditto target/Blesk-app "$APP"
+# The published app must have the helper, only a build on an older Mac may be without it.
+codesign --force --options runtime --timestamp --identifier app.blesk.fotky.helper --sign "$ID" "$APP/Contents/Helpers/blesk-helper"
 codesign --force --options runtime --timestamp --sign "$ID" "$APP"
 codesign --verify --strict "$APP"
 

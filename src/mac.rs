@@ -1000,6 +1000,16 @@ unsafe fn plane(b: *const CvBuffer) -> Option<([usize; 2], Vec<f32>)> {
 
 /// Asks the system what is in the picture. `take` gets the results and the handler they came from.
 fn seen<T>(px: &Pixels, what: &std::ffi::CStr, take: impl FnOnce(*mut AnyObject, *mut AnyObject) -> Option<T>) -> Option<T> {
+    seen_as(px, what, |_| {}, take)
+}
+
+/// `set` can change the request before it is performed.
+fn seen_as<T>(
+    px: &Pixels,
+    what: &std::ffi::CStr,
+    set: impl FnOnce(*mut AnyObject),
+    take: impl FnOnce(*mut AnyObject, *mut AnyObject) -> Option<T>,
+) -> Option<T> {
     use objc2::runtime::{AnyClass, Bool};
     use objc2::{class, msg_send};
     static LOADED: OnceLock<bool> = OnceLock::new();
@@ -1023,6 +1033,7 @@ fn seen<T>(px: &Pixels, what: &std::ffi::CStr, take: impl FnOnce(*mut AnyObject,
         let handler = made.0.cast_mut().cast::<AnyObject>();
         let ask: *mut AnyObject = msg_send![kind, new];
         let ask = Owned::new(ask.cast_const().cast())?;
+        set(ask.0.cast_mut().cast());
         let list: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: ask.0.cast::<AnyObject>()];
         let no_error: *mut *mut AnyObject = std::ptr::null_mut();
         let ok: Bool = msg_send![handler, performRequests: list, error: no_error];
@@ -1031,6 +1042,96 @@ fn seen<T>(px: &Pixels, what: &std::ffi::CStr, take: impl FnOnce(*mut AnyObject,
         }
         let results: *mut AnyObject = msg_send![ask.0.cast::<AnyObject>(), results];
         if results.is_null() { None } else { take(results, handler) }
+    })
+}
+
+/// The main number of the macOS version, 0 when it can't be found out.
+pub fn system_version() -> u32 {
+    let mut buf = [0u8; 32];
+    let mut len = buf.len();
+    // SAFETY: writes at most `len` bytes and ends them with zero.
+    let r = unsafe { libc::sysctlbyname(c"kern.osproductversion".as_ptr(), buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+    let text = std::ffi::CStr::from_bytes_until_nul(&buf).ok().and_then(|c| c.to_str().ok()).filter(|_| r == 0);
+    text.and_then(|t| t.split('.').next()?.parse().ok()).unwrap_or(0)
+}
+
+/// This thread gives way to the window and to other programs.
+pub fn give_way() {
+    // SAFETY: only changes the priority of the current thread.
+    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+}
+
+/// Text of an object that can be asked for UTF-8.
+///
+/// # Safety
+/// `s` is an NSString or null and lives during the call.
+unsafe fn read_string(s: *mut AnyObject) -> Option<String> {
+    let text: *const std::ffi::c_char = if s.is_null() { null() } else { unsafe { objc2::msg_send![s, UTF8String] } };
+    (!text.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy().into_owned())
+}
+
+/// Names of things the system is sure it sees, from the surest.
+pub fn things(px: &Pixels) -> Option<Vec<String>> {
+    use objc2::{msg_send, runtime::Bool};
+    seen(px, c"VNClassifyImageRequest", |results, _| {
+        let mut out = Vec::new();
+        // SAFETY: an array of classifications, each with a name and a confidence.
+        unsafe {
+            let n: usize = msg_send![results, count];
+            for i in 0..n {
+                let one: *mut AnyObject = msg_send![results, objectAtIndex: i];
+                let sure: Bool = msg_send![one, hasMinimumRecall: 0.01f32, forPrecision: 0.9f32];
+                if sure.as_bool() {
+                    let much: f32 = msg_send![one, confidence];
+                    out.extend(read_string(msg_send![one, identifier]).map(|t| (much, t)));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Some(out.into_iter().map(|x| x.1).collect())
+    })
+}
+
+/// How good the picture looks to the system, from -1 to 1. Needs macOS 15.
+pub fn beauty(px: &Pixels) -> Option<f32> {
+    use objc2::{msg_send, runtime::Bool};
+    seen(px, c"VNCalculateImageAestheticsScoresRequest", |results, _| {
+        // SAFETY: an array with one observation.
+        unsafe {
+            let one: *mut AnyObject = msg_send![results, firstObject];
+            if one.is_null() {
+                return None;
+            }
+            // Receipts, papers and pictures of the screen are not nice photos, however sharp they are.
+            let paper: Bool = msg_send![one, isUtility];
+            let score: f32 = msg_send![one, overallScore];
+            Some(if paper.as_bool() { -1.0 } else { score })
+        }
+    })
+}
+
+/// Lines of text written in the picture.
+pub fn written(px: &Pixels) -> Option<Vec<String>> {
+    use objc2::msg_send;
+    seen(px, c"VNRecognizeTextRequest", |results, _| {
+        let mut out = Vec::new();
+        // SAFETY: an array of text observations, each with an array of candidates.
+        unsafe {
+            let n: usize = msg_send![results, count];
+            for i in 0..n {
+                let one: *mut AnyObject = msg_send![results, objectAtIndex: i];
+                let best: *mut AnyObject = msg_send![one, topCandidates: 1usize];
+                let best: *mut AnyObject = msg_send![best, firstObject];
+                if best.is_null() {
+                    continue;
+                }
+                let sure: f32 = msg_send![best, confidence];
+                if sure >= 0.4 {
+                    out.extend(read_string(msg_send![best, string]));
+                }
+            }
+        }
+        Some(out)
     })
 }
 
@@ -1108,6 +1209,70 @@ pub fn faces(px: &Pixels) -> Option<Vec<Face>> {
                     }
                 }
                 out.push(Face { area: b, sure, eyes });
+            }
+        }
+        Some(out)
+    })
+}
+
+/// Boxes of observations as fractions of the picture: left, top, right, bottom.
+///
+/// # Safety
+/// `list` must be an array of observations with a box.
+unsafe fn boxes(list: *mut AnyObject, sure: f32) -> Vec<[f32; 4]> {
+    use objc2::msg_send;
+    // SAFETY: see above; an empty array or nil has no items.
+    unsafe {
+        let n: usize = if list.is_null() { 0 } else { msg_send![list, count] };
+        let one = |i: usize| {
+            let one: *mut AnyObject = msg_send![list, objectAtIndex: i];
+            let c: f32 = msg_send![one, confidence];
+            let b: CGRect = msg_send![one, boundingBox];
+            (c >= sure).then_some([b.x as f32, 1.0 - (b.y + b.h) as f32, (b.x + b.w) as f32, 1.0 - b.y as f32])
+        };
+        (0..n.min(60)).filter_map(one).collect()
+    }
+}
+
+/// Whole figures of people.
+pub fn people(px: &Pixels) -> Option<Vec<[f32; 4]>> {
+    use objc2::msg_send;
+    // SAFETY: the property exists since macOS 12; the results are observations with a box.
+    let whole = |ask: *mut AnyObject| unsafe { msg_send![ask, setUpperBodyOnly: false] };
+    seen_as(px, c"VNDetectHumanRectanglesRequest", whole, |r, _| Some(unsafe { boxes(r, 0.5) }))
+}
+
+/// Things that stand out in the picture, whatever they are.
+pub fn objects(px: &Pixels) -> Option<Vec<[f32; 4]>> {
+    use objc2::msg_send;
+    seen(px, c"VNGenerateObjectnessBasedSaliencyImageRequest", |results, _| unsafe {
+        // SAFETY: the first result is a saliency observation, its list may be nil.
+        let first: *mut AnyObject = msg_send![results, firstObject];
+        if first.is_null() {
+            return None;
+        }
+        Some(boxes(msg_send![first, salientObjects], 0.0))
+    })
+}
+
+/// How well each face came out, from 0 to 1, with its box; `None` when the system can't tell.
+/// It counts whether the person looks into the camera with open eyes, the light and sharpness.
+pub fn face_quality(px: &Pixels) -> Option<Vec<([f32; 4], f32)>> {
+    use objc2::msg_send;
+    seen(px, c"VNDetectFaceCaptureQualityRequest", |results, _| {
+        let mut out = Vec::new();
+        // SAFETY: an array of face observations; the quality is a number object or nothing.
+        unsafe {
+            let n: usize = msg_send![results, count];
+            for i in 0..n.min(60) {
+                let one: *mut AnyObject = msg_send![results, objectAtIndex: i];
+                let quality: *mut AnyObject = msg_send![one, faceCaptureQuality];
+                if quality.is_null() {
+                    continue;
+                }
+                let q: f32 = msg_send![quality, floatValue];
+                let b: CGRect = msg_send![one, boundingBox];
+                out.push(([b.x as f32, 1.0 - (b.y + b.h) as f32, (b.x + b.w) as f32, 1.0 - b.y as f32], q));
             }
         }
         Some(out)

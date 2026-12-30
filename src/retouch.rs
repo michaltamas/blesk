@@ -537,23 +537,45 @@ pub const EDGE: f32 = 0.009;
 /// The same for a layer that edits only the object.
 pub const TIGHT: f32 = 0.002;
 
-/// How deep inside the mask each point lies.
+/// How deep inside the mask each point lies: the exact distance to the nearest point outside. An estimate would
+/// make large circles reach over the outline here and there, and the edge would be wavy.
 fn depth(on: &[bool], w: usize, h: usize) -> Vec<f32> {
-    // Distance to the nearest point outside, in two passes.
-    let mut far: Vec<f32> = on.iter().map(|o| if *o { f32::MAX } else { 0.0 }).collect();
-    let mut pass = |i: usize, near: [(isize, isize, f32); 4]| {
-        let (x, y) = ((i % w) as isize, (i / w) as isize);
-        for (dx, dy, k) in near {
-            let (qx, qy) = (x + dx, y + dy);
-            if (0..w as isize).contains(&qx) && (0..h as isize).contains(&qy) {
-                far[i] = far[i].min(far[qy as usize * w + qx as usize] + k);
+    // Lower envelope of parabolas (Felzenszwalb and Huttenlocher), columns first, then rows.
+    const FAR: f32 = 1e12;
+    let mut all: Vec<f32> = on.iter().map(|o| if *o { FAR } else { 0.0 }).collect();
+    let (mut from, mut at, mut start) = (Vec::new(), Vec::new(), Vec::new());
+    for (lines, len, step, next) in [(w, h, w, 1), (h, w, 1, w)] {
+        for l in 0..lines {
+            let place = |i: usize| l * next + i * step;
+            from.clear();
+            from.extend((0..len).map(|i| all[place(i)]));
+            at.clear();
+            start.clear();
+            for q in (0..len).filter(|q| from[*q] < FAR) {
+                let mut s = f32::MIN;
+                while let Some(&p) = at.last() {
+                    let (p, qf): (usize, f32) = (p, q as f32);
+                    s = ((from[q] + qf * qf) - (from[p] + (p * p) as f32)) / (2.0 * (q - p) as f32);
+                    if s > start[start.len() - 1] {
+                        break;
+                    }
+                    at.pop();
+                    start.pop();
+                    s = f32::MIN;
+                }
+                at.push(q);
+                start.push(s);
+            }
+            let mut k = 0;
+            for i in 0..if at.is_empty() { 0 } else { len } {
+                while k + 1 < at.len() && start[k + 1] < i as f32 {
+                    k += 1;
+                }
+                all[place(i)] = (i as f32 - at[k] as f32).powi(2) + from[at[k]];
             }
         }
-    };
-    const D: f32 = std::f32::consts::SQRT_2;
-    (0..w * h).for_each(|i| pass(i, [(-1, 0, 1.0), (0, -1, 1.0), (-1, -1, D), (1, -1, D)]));
-    (0..w * h).rev().for_each(|i| pass(i, [(1, 0, 1.0), (0, 1, 1.0), (1, 1, D), (-1, 1, D)]));
-    far
+    }
+    all.iter().map(|v| if *v < FAR { v.sqrt() } else { f32::MAX }).collect()
 }
 
 /// Covers a mask with circles from the largest, so that an object becomes a stroke like one painted by hand:
@@ -568,8 +590,8 @@ fn cover(on: &[bool], w: usize, h: usize, grow: f32) -> Vec<[f32; 3]> {
         if done[i] {
             continue;
         }
-        // The distance is counted in steps and overshoots slightly.
-        let (x, y, r) = ((i % w) as f32, (i / w) as f32, (far[i] * 0.94).max(1.0) + grow);
+        // The outline runs halfway between the last point inside and the first one outside.
+        let (x, y, r) = ((i % w) as f32, (i / w) as f32, (far[i] - 0.5 + grow).max(1.0));
         out.push([x + 0.5, y + 0.5, r]);
         let span = |c: f32, n: usize| ((c - r).max(0.0) as usize, ((c + r + 1.0) as usize).min(n));
         let ((x0, x1), (y0, y1)) = (span(x, w), span(y, h));
@@ -695,28 +717,36 @@ pub fn object(px: &Pixels, file: u16, p: [f32; 2], edge: f32) -> Option<Stroke> 
         if o.on.iter().filter(|v| **v).count() * 10 > o.on.len() * 7 {
             return None;
         }
-        let k = (o.size[0].max(o.size[1]) as f32 / MASK as f32).max(1.0);
-        let small = o.size.map(|n| ((n as f32 / k).round() as usize).max(1));
-        let on: Vec<bool> = (0..small[0] * small[1])
-            .map(|i| {
-                let (x, y) = (i % small[0] * o.size[0] / small[0], i / small[0] * o.size[1] / small[1]);
-                o.on[y * o.size[0] + x]
-            })
-            .collect();
-        let mut on = on;
         // An edit of the object should not touch what shows through its hair.
-        for i in if edge < EDGE { Vec::new() } else { wisps(look, &o) } {
-            on[(i / size[0] * small[1] / size[1]) * small[0] + i % size[0] * small[0] / size[0]] = true;
-        }
-        // Photo pixels per point of the mask. Hair and a soft edge lie outside the mask.
-        let scale = size[0] as f32 / small[0] as f32;
-        let grow = small[0].max(small[1]) as f32 * edge;
-        let circles: Vec<_> = cover(&on, small[0], small[1], grow)
-            .iter()
-            .map(|[x, y, r]| [x * scale + from[0] as f32, y * scale + from[1] as f32, r * scale])
-            .collect();
+        let hair = if edge < EDGE { Vec::new() } else { wisps(look, &o) };
+        let circles = outline(&o, &hair, size, from, edge);
         (!circles.is_empty()).then(|| stroke(&circles, px.size, file))
     })
+}
+
+/// A selection made by clicks as a stroke. It covers the whole photo of the given size.
+pub fn selected(o: &mac::Object, size: [usize; 2], file: u16, edge: f32) -> Option<Stroke> {
+    let circles = outline(o, &[], size, [0, 0], edge);
+    (!circles.is_empty()).then(|| stroke(&circles, size, file))
+}
+
+/// Circles that cover an object found in a cutout of the photo; `more` are other points of the cutout to cover.
+fn outline(o: &mac::Object, more: &[usize], size: [usize; 2], from: [usize; 2], edge: f32) -> Vec<[f32; 3]> {
+    let k = (o.size[0].max(o.size[1]) as f32 / MASK as f32).max(1.0);
+    let small = o.size.map(|n| ((n as f32 / k).round() as usize).max(1));
+    let mut on: Vec<bool> = (0..small[0] * small[1])
+        .map(|i| {
+            let (x, y) = (i % small[0] * o.size[0] / small[0], i / small[0] * o.size[1] / small[1]);
+            o.on[y * o.size[0] + x]
+        })
+        .collect();
+    for i in more {
+        on[(i / size[0] * small[1] / size[1]) * small[0] + i % size[0] * small[0] / size[0]] = true;
+    }
+    // Photo pixels per point of the mask. Hair and a soft edge lie outside the mask.
+    let scale = size[0] as f32 / small[0] as f32;
+    let grow = small[0].max(small[1]) as f32 * edge;
+    cover(&on, small[0], small[1], grow).iter().map(|[x, y, r]| [x * scale + from[0] as f32, y * scale + from[1] as f32, r * scale]).collect()
 }
 
 /// Moves what the place `i` covers by `d`; the hole left behind stays filled from the surroundings.
@@ -1397,6 +1427,17 @@ mod tests {
         let inside = |i: usize| (w * 47 / 100..w * 53 / 100).contains(&(i % w)) && (h * 34 / 100..h * 66 / 100).contains(&(i / w));
         let all: Vec<f32> = (0..a.px.len()).filter(|i| inside(*i)).map(|i| d(&a.px[i], &b.px[i])).collect();
         all.iter().sum::<f32>() / all.len() as f32
+    }
+
+    #[test]
+    fn depth_is_exact() {
+        let [w, h] = [31usize, 23];
+        // Something irregular with several holes.
+        let on: Vec<bool> = (0..w * h).map(|i| (i * 7919 + i * i * 31) % 97 > 3).collect();
+        let out: Vec<_> = (0..w * h).filter(|i| !on[*i]).collect();
+        let near = |i: usize| out.iter().map(|o| ((i % w) as f32 - (o % w) as f32).hypot((i / w) as f32 - (o / w) as f32)).fold(f32::MAX, f32::min);
+        depth(&on, w, h).iter().enumerate().for_each(|(i, d)| assert!((d - near(i)).abs() < 1e-3, "{i}: {d} {}", near(i)));
+        assert!(depth(&[true; 6], 3, 2).iter().all(|d| *d == f32::MAX));
     }
 
     #[test]
