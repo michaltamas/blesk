@@ -742,7 +742,7 @@ impl App {
         let Some(mut f) = self.form.take() else { return };
         let (mut go, mut stop) = (false, false);
         let mut look = None;
-        let modal = egui::Modal::new(egui::Id::unique("import")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("import")).frame(kit::dialog(ctx, 22.0)).show(ctx, |ui| {
             ui.set_width(520.0);
             ui.label(egui::RichText::new(tr("Import from a card")).size(15.0).strong());
             ui.add_space(8.0);
@@ -865,7 +865,7 @@ impl App {
         let Some(made) = self.imported.take() else { return };
         let mut close = false;
         let mut open = None;
-        let modal = egui::Modal::new(egui::Id::unique("imported")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("imported")).frame(kit::dialog(ctx, 22.0)).show(ctx, |ui| {
             ui.set_width(460.0);
             let r = match &made {
                 Err(t) => {

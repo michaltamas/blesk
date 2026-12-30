@@ -694,6 +694,7 @@ impl App {
             }
         }
         if v.info {
+            self.who.get_or_insert_with(crate::people::who);
             self.info_card(ui, head.left_bottom() + vec2(12.0, 10.0), &item);
         }
 
@@ -851,6 +852,9 @@ impl App {
             add("ISO", i.iso.map(|i| format!("{i:.0}")));
             add(tr("Focal length"), i.focal.map(|f| format!("{f:.0} mm")));
             add(tr("Place"), i.place.map(|[a, b]| format!("{a:.4}, {b:.4}")));
+        }
+        if let Some(w) = self.who.as_ref().and_then(|w| w.get(&item.id)) {
+            rows.push((tr("People"), w.join(", ")));
         }
         if let Some(s) = crate::settings::known(item) {
             if !s.words.is_empty() {

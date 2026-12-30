@@ -66,6 +66,8 @@ pub enum Filter {
     Kept,
     Rejected,
     Undecided,
+    Edited,
+    Untouched,
     Label(u8),
     Similar,
     Video,
@@ -76,7 +78,7 @@ pub enum Filter {
 }
 
 impl Filter {
-    pub const ALL: [(Filter, &'static str); 15] = [
+    pub const ALL: [(Filter, &'static str); 17] = [
         (Filter::All, mark("All photos")),
         (Filter::Raw, mark("RAW only")),
         (Filter::Other, mark("No RAW")),
@@ -84,6 +86,8 @@ impl Filter {
         (Filter::Kept, mark("Kept")),
         (Filter::Rejected, mark("Rejected")),
         (Filter::Undecided, mark("Undecided")),
+        (Filter::Edited, mark("Edited")),
+        (Filter::Untouched, mark("Not edited")),
         (Filter::Label(1), mark("Red label")),
         (Filter::Label(2), mark("Yellow label")),
         (Filter::Label(3), mark("Green label")),
@@ -129,6 +133,8 @@ pub struct Settings {
     pub import_twice: bool,
     pub import_layout: import::Layout,
     pub export: export::Recipe,
+    /// Folders a person added to Favorites.
+    pub pins: Vec<PathBuf>,
 }
 
 /// Offer to become the default app for photos.
@@ -149,6 +155,7 @@ impl Default for Settings {
             import_twice: false,
             import_layout: import::Layout::default(),
             export: export::Recipe::default(),
+            pins: Vec::new(),
         }
     }
 }
@@ -200,6 +207,7 @@ impl Settings {
                 "import-twice" => s.import_twice = v == "1",
                 "import-layout" => s.import_layout = import::Layout::from_code(v),
                 "export" => s.export = export::Recipe::from_line(v).unwrap_or_default(),
+                "pin" => s.pins.push(v.into()),
                 "folder" => s.folder = Some(v.into()),
                 _ => {}
             }
@@ -218,6 +226,7 @@ impl Settings {
                 more += &format!("{k}={t}\n");
             }
         }
+        more.extend(self.pins.iter().filter_map(|p| path(p)).map(|p| format!("pin={p}\n")));
         more += &format!("export={}\n", self.export.line());
         format!(
             "grid={}\ndesc={}\nthumb={}\nstrip={}\nsort={sort}\nasked={}\nlang={}\npair={}\nhold={}\n{more}folder={folder}\n",
@@ -323,6 +332,16 @@ fn read_eyes(i: &Arc<Item>) -> Option<(u64, similar::Seen)> {
     Some((i.id, made.ok().flatten().unwrap_or_default()))
 }
 
+/// Has its own light, crop or anything else a person changed; the disk is not touched.
+fn edited(i: &Item) -> bool {
+    settings::known(i).is_some_and(|s| {
+        let mut look = s.look.clone();
+        // The camera writes down how it was held.
+        look.shape.orientation = 0;
+        look != Default::default()
+    })
+}
+
 type Marks = (Arc<Item>, Arc<settings::Settings>);
 
 /// Stars, the label and keywords written with the photo.
@@ -362,6 +381,10 @@ pub struct App {
     pub contents: crate::content::Contents,
     pub hazy: crate::smudge::Hazy,
     pub people: Option<crate::people::View>,
+    /// Names of people in photos; read when they are needed.
+    pub who: Option<HashMap<u64, Vec<String>>>,
+    /// How much room saved previews take, counted when the settings are opened.
+    pub room: crate::thumbs::Room,
     /// Subfolders are shown only because of the search.
     pub deep_search: bool,
     pub saver: Saver,
@@ -418,6 +441,11 @@ pub struct App {
     pub steps: Vec<Step>,
     /// This photo should be shown as soon as it is in the list.
     pub find: Option<PathBuf>,
+    /// What was selected in folders when they were left, and what of it should be selected now.
+    places: HashMap<PathBuf, PathBuf>,
+    back_to: Option<PathBuf>,
+    /// When the thumbnails moved last and where they were; the date shows up meanwhile.
+    pub moved: (f32, Option<std::time::Instant>),
     /// Rejected photos waiting for confirmation that they go to the Trash.
     pub clearing: Option<Vec<Arc<Item>>>,
     pub help: bool,
@@ -495,13 +523,15 @@ impl App {
             c.request_repaint();
         });
         let outcomes = channel();
+        let mut tree = Tree::new();
+        tree.set_pins(set.pins.clone());
         let mut app = Self {
             saved: set.text(),
             set,
             scanner,
             thumbs: Thumbs::new(ctx),
             loader: Loader::new(ctx),
-            tree: Tree::new(),
+            tree,
             viewer: None,
             folder: PathBuf::new(),
             ticket: 0,
@@ -550,6 +580,8 @@ impl App {
             contents: Default::default(),
             hazy: Default::default(),
             people: None,
+            who: None,
+            room: Default::default(),
             deep_search: false,
             filter: Filter::All,
             selected: None,
@@ -559,6 +591,9 @@ impl App {
             rejected: 0,
             steps: Vec::new(),
             find: None,
+            places: HashMap::new(),
+            back_to: None,
+            moved: (0.0, None),
             clearing: None,
             help: false,
             cards: Vec::new(),
@@ -610,7 +645,7 @@ impl App {
 
     pub fn open_folder(&mut self, path: PathBuf) {
         if path != self.folder {
-            self.back.push(std::mem::take(&mut self.folder));
+            self.back.push(self.folder.clone());
             self.forward.clear();
         }
         self.load(path);
@@ -624,6 +659,14 @@ impl App {
         if path != self.folder {
             self.steps.clear();
             self.find = None;
+            let at = self.selected.and_then(|s| self.shown_folders.get(s).map(|f| f.path.clone()).or_else(|| Some(self.photo(s)?.path.clone())));
+            if let Some(at) = at {
+                self.places.insert(self.folder.clone(), at);
+            }
+            // On the way up the folder one comes from is selected.
+            let from = self.folder.strip_prefix(&path).ok().and_then(|p| p.components().next()).map(|c| path.join(c));
+            self.back_to = from.or_else(|| self.places.get(&path).cloned()).filter(|_| self.wanted.is_none());
+            self.moved = (f32::NAN, None);
         }
         (self.anchor, self.rejected) = (None, 0);
         self.picked.clear();
@@ -648,6 +691,25 @@ impl App {
         self.rescan();
     }
 
+    /// Selects what was selected when this folder was left.
+    fn return_to(&mut self) -> bool {
+        let Some(p) = &self.back_to else { return false };
+        let folder = self.shown_folders.iter().position(|f| f.path == *p);
+        let photo = || self.view.iter().position(|i| i.path == *p).map(|i| i + self.shown_folders.len());
+        let Some(at) = folder.or_else(photo) else { return false };
+        self.choose(Some(at), false, false);
+        (self.reset_scroll, self.reveal, self.center) = (false, true, true);
+        true
+    }
+
+    /// Every photo of the folder again, whatever was hiding some.
+    pub fn show_all(&mut self) {
+        (self.filter, self.stars) = (Filter::All, Stars::Any);
+        self.search.clear();
+        self.reveal = true;
+        self.refresh();
+    }
+
     /// Other photos are shown than those that were looked at.
     pub fn look_again(&mut self) {
         self.contents.again();
@@ -670,13 +732,13 @@ impl App {
     }
     pub fn go_back(&mut self) {
         if let Some(p) = self.back.pop() {
-            self.forward.push(std::mem::take(&mut self.folder));
+            self.forward.push(self.folder.clone());
             self.load(p);
         }
     }
     pub fn go_forward(&mut self) {
         if let Some(p) = self.forward.pop() {
-            self.back.push(std::mem::take(&mut self.folder));
+            self.back.push(self.folder.clone());
             self.load(p);
         }
     }
@@ -728,6 +790,10 @@ impl App {
                     if self.jump_to(found.as_deref()) || done {
                         self.find = None;
                     }
+                    // Unless something else has been selected meanwhile.
+                    if self.selected.is_some() || self.viewer.is_some() || self.return_to() || done {
+                        self.back_to = None;
+                    }
                     if self.demo_pick {
                         use Flag::{Kept, None as Not, Rejected};
                         for (n, i) in self.view.iter().enumerate() {
@@ -744,9 +810,12 @@ impl App {
                             "words" => self.ask_words(some),
                             "map" => self.toggle_map(),
                             "ideas" => some.into_iter().take(1).for_each(|i| self.demo_ideas(ctx, i)),
-                            "people" => {
+                            "people" | "names" => {
                                 self.set.people = true;
                                 self.toggle_people();
+                                if let Some(p) = &mut self.people {
+                                    p.demo = w == "names";
+                                }
                             }
                             _ => self.ask_export(some, None),
                         }
@@ -819,7 +888,7 @@ impl App {
             if ended && self.viewer.is_none() {
                 let marks = std::mem::take(&mut self.new_stars) && (self.by_stars() || self.by_flags());
                 let words = std::mem::take(&mut self.new_words) && !self.search.is_empty();
-                if marks || words {
+                if marks || words || matches!(self.filter, Filter::Edited | Filter::Untouched) {
                     self.refresh();
                 }
             }
@@ -1054,6 +1123,10 @@ impl App {
             Filter::All if self.stars == Stars::Any => self.folders.iter().filter(|f| hit(&f.fold)).cloned().collect(),
             _ => Vec::new(),
         };
+        if !words.is_empty() && self.who.is_none() {
+            self.who = Some(crate::people::who());
+        }
+        let nobody = HashMap::new();
         let places = crate::words::places(&words, &self.items, &self.folder);
         let best = if self.filter == Filter::Best { self.best(&behind) } else { HashSet::new() };
         self.view = self
@@ -1066,6 +1139,8 @@ impl App {
                 Filter::Kept => self.ratings.flag(&i.path) == Flag::Kept,
                 Filter::Rejected => self.ratings.flag(&i.path) == Flag::Rejected,
                 Filter::Undecided => self.ratings.flag(&i.path) == Flag::None,
+                Filter::Edited => edited(i),
+                Filter::Untouched => i.kind != Kind::Video && !edited(i),
                 Filter::Label(n) => self.label_of(i) == n,
                 Filter::Video => i.kind == Kind::Video,
                 Filter::Similar => self.groups.contains_key(&i.id),
@@ -1074,7 +1149,7 @@ impl App {
             })
             .filter(|i| self.people.as_ref().is_none_or(|p| p.holds(i)))
             .filter(|i| self.map.as_ref().is_none_or(|m| m.holds(i, &self.meta)))
-            .filter(|i| !behind.contains(&i.id) && crate::words::hit(&words, i, &self.texts, &self.meta, &self.contents.all, &places) && self.stars.hit(self.stars_of(i)))
+            .filter(|i| !behind.contains(&i.id) && crate::words::hit(&words, i, &self.texts, &self.meta, &self.contents.all, &places, self.who.as_ref().unwrap_or(&nobody)) && self.stars.hit(self.stars_of(i)))
             .cloned()
             .collect();
         order(&mut self.view, self.set.sort, self.set.desc, &self.meta, &self.ratings, self.seed);
@@ -1808,8 +1883,10 @@ mod tests {
             import_twice: true,
             import_layout: import::Layout::One,
             export: export::Recipe { long: 2048, text: "© me".into(), ..Default::default() },
+            pins: vec!["/a b".into(), "/c=d".into()],
         };
         assert_eq!(Settings::parse(&s.text()).text(), s.text());
+        assert_eq!(Settings::parse(&s.text()).pins, s.pins);
         assert_eq!(Settings::parse("thumb=99999\nnonsense").thumb, THUMB_MAX);
         // Settings from before languages, or from a newer version: English.
         assert!(Settings::parse("sort=taken").lang == Lang::En && Settings::parse("lang=xx").lang == Lang::En);

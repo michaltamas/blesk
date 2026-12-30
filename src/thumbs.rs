@@ -438,6 +438,62 @@ pub fn added(dir: &std::path::Path, bytes: u64) {
     }
 }
 
+/// Bytes taken by all saved previews and by the large ones among them.
+type Taken = (u64, u64);
+
+/// Counts and deletes saved previews in the background.
+#[derive(Default)]
+pub struct Room {
+    inbox: Option<Receiver<Taken>>,
+    pub taken: Option<Taken>,
+    asked: Option<Instant>,
+}
+
+fn is_large(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.ends_with("-v.preview"))
+}
+
+fn count(dir: &std::path::Path, delete: bool) -> Taken {
+    let mut sum = (0, 0);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (path, large) = (e.path(), is_large(&e.file_name()));
+        if !path.extension().is_some_and(|x| x == "jpg" || x == "preview") || (large && delete && std::fs::remove_file(&path).is_ok()) {
+            continue;
+        }
+        let len = e.metadata().map_or(0, |m| m.len());
+        sum = (sum.0 + len, sum.1 + if large { len } else { 0 });
+    }
+    sum
+}
+
+impl Room {
+    /// Called while the settings are open.
+    pub fn look(&mut self, ctx: &egui::Context) {
+        if let Some(t) = self.inbox.as_ref().and_then(|i| i.try_recv().ok()) {
+            (self.taken, self.inbox) = (Some(t), None);
+        }
+        if self.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+            self.start(ctx, false);
+        }
+    }
+
+    /// The large ones are read again from the network when a photo is opened, so nothing is lost.
+    pub fn delete_large(&mut self, ctx: &egui::Context) {
+        self.start(ctx, true);
+    }
+
+    fn start(&mut self, ctx: &egui::Context, delete: bool) {
+        let Some(dir) = disk::cache_dir() else { return };
+        let (tx, rx) = channel();
+        (self.inbox, self.asked) = (Some(rx), Some(Instant::now()));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(count(&dir, delete));
+            ctx.request_repaint();
+        });
+    }
+}
+
 /// Deletes the oldest saved thumbnails when there are too many.
 fn prune(dir: &std::path::Path, limit: u64) {
     let mut files: Vec<_> = std::fs::read_dir(dir)
@@ -480,11 +536,14 @@ mod tests {
             f.set_modified(start + Duration::from_secs(n)).unwrap();
         }
         std::fs::write(dir.join("details.txt"), [0; 5000]).unwrap();
+        assert_eq!(count(&dir, false), (1000, 1000));
         prune(&dir, 1000);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 11, "it is within the limit");
         prune(&dir, 800);
         let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
+        std::fs::write(dir.join("a-400.jpg"), [0; 50]).unwrap();
+        assert_eq!((count(&dir, true), std::fs::read_dir(&dir).unwrap().count()), ((50, 0), 2), "only large previews are deleted");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(left, ["4-v.preview", "5-v.preview", "6-v.preview", "7-v.preview", "8-v.preview", "9-v.preview", "details.txt"]);
     }

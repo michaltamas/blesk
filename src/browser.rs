@@ -175,7 +175,7 @@ impl App {
                     self.refresh();
                 }
                 let edit = egui::TextEdit::singleline(&mut self.search)
-                    .hint_text(tr("Name, keyword, camera, lens"))
+                    .hint_text(tr("Name, keyword, person, camera, lens"))
                     .desired_width(f32::INFINITY)
                     .margin(Margin::symmetric(8, 5));
                 let r = ui.add(edit);
@@ -260,6 +260,20 @@ impl App {
             let mut content = self.set.content;
             if ui.checkbox(&mut content, tr("Search by what is in the photos")).on_hover_text(tr(CONTENT)).changed() {
                 self.show_contents(content);
+            }
+            ui.separator();
+            self.room.look(ui.ctx());
+            if let Some((all, large)) = self.room.taken {
+                ui.label(egui::RichText::new(trf("Saved previews take {}", &[&kit::bytes(all)])).size(12.0).color(WEAK))
+                    .on_hover_text(tr("They make opening folders and photos fast. Above 4 GB the oldest are deleted by themselves."));
+                if large > 0
+                    && ui
+                        .button(trf("Delete large previews ({})", &[&kit::bytes(large)]))
+                        .on_hover_text(tr("Those of opened photos from a network disk. Your photos and edits stay as they are."))
+                        .clicked()
+                {
+                    self.room.delete_large(ui.ctx());
+                }
             }
             ui.separator();
             for (l, name) in Lang::ALL {
@@ -360,6 +374,9 @@ impl App {
                 self.stars = stars;
                 self.reset_scroll = true;
                 self.refresh();
+            }
+            if (self.filter != Filter::All || self.stars != Stars::Any) && icon_button(ui, Icon::Close, tr("Show all photos"), false, true).clicked() {
+                self.show_all();
             }
             if ui
                 .checkbox(&mut self.deep, tr("Include subfolders"))
@@ -487,6 +504,44 @@ impl App {
             Color32::from_gray(58),
         );
         ui.painter().text(r.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, text, kit::font(14.0), WEAK);
+        let hiding = !self.search.is_empty() || self.filter != Filter::All || self.stars != Stars::Any;
+        if hiding && !self.items.is_empty() {
+            let b = Rect::from_center_size(r.center() + vec2(0.0, 46.0), vec2(170.0, 26.0));
+            if ui.put(b, egui::Button::new(tr("Show all photos"))).clicked() {
+                self.show_all();
+            }
+        }
+    }
+
+    /// The day of the first photo on screen while the thumbnails move, when they are sorted by time.
+    fn day_bubble(&mut self, ui: &egui::Ui, r: Rect, top: f32, first: usize) {
+        let (was, when) = self.moved;
+        if was.is_nan() {
+            // The first look at a folder is not a move.
+            self.moved = (top, None);
+        } else if (was - top).abs() > 0.5 {
+            self.moved = (top, Some(std::time::Instant::now()));
+        }
+        let left: f32 = 1.0 - when.map_or(1.0, |t| t.elapsed().as_secs_f32());
+        if left <= 0.0 {
+            return;
+        }
+        let Some(i) = self.view.get(first) else { return };
+        let day = match self.set.sort {
+            Sort::Taken => self.meta.get(&i.id).and_then(|m| m.taken.as_deref()).map(kit::exif_date),
+            Sort::Modified => Some(kit::date(i.modified)),
+            Sort::Created => Some(kit::date(i.created)),
+            Sort::Added => Some(kit::date(i.added)),
+            _ => None,
+        };
+        let Some(day) = day.as_deref().and_then(|d| Some(d.rsplit_once(' ')?.0)) else { return };
+        let fade = (left * 4.0).min(1.0);
+        let p = ui.painter();
+        let text = p.layout_no_wrap(day.to_owned(), kit::font(14.0), Color32::WHITE.gamma_multiply(fade));
+        let b = Rect::from_min_size(pos2(r.right() - text.size().x - 42.0, r.top() + 10.0), text.size() + vec2(24.0, 12.0));
+        p.rect_filled(b, 7.0, Color32::from_black_alpha((210.0 * fade) as u8));
+        p.galley(b.min + vec2(12.0, 6.0), text, Color32::WHITE);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(if left > 0.25 { ((left - 0.25) * 1000.0) as u64 + 1 } else { 16 }));
     }
 
     // ------------------------------------------------------------ thumbnails
@@ -596,6 +651,7 @@ impl App {
         let (top, bottom) = out.inner;
         let index = |y: f32| (((y - GAP) / step_y).max(0.0) as usize * cols).min(total);
         let (a, b) = (index(top), (index(bottom) + cols).min(total));
+        self.day_bubble(ui, out.inner_rect, top, a.max(folders) - folders);
         let below = b..(index(bottom + AHEAD) + cols).clamp(b, total);
         let above = index((top - AHEAD).max(0.0)).min(a)..a;
         let list: Vec<_> = (a..b)
@@ -747,6 +803,7 @@ impl App {
         self.remember_view(ui, "list-view", &out, place);
         self.page = ((out.inner_rect.height() / ROW) as usize).max(1);
         let (a, b) = out.inner;
+        self.day_bubble(ui, out.inner_rect, out.state.clamped_offset().y, a.max(folders) - folders);
         let extra = (AHEAD / ROW) as usize;
         let list: Vec<_> = (a..(b + extra).min(total))
             .chain(a.saturating_sub(extra)..a)
@@ -788,20 +845,13 @@ impl App {
                 self.perform(ui.ctx(), &item, a, None);
             }
         } else if let Some(i) = self.menu_at {
-            let path = match self.shown_folders.get(i) {
-                Some(f) => Some(f.path.clone()),
-                None => self.photo(i).map(|p| p.path.clone()),
-            };
-            if let Some(path) = path {
+            if let Some(path) = self.shown_folders.get(i).map(|f| f.path.clone()) {
                 resp.context_menu(|ui| {
                     if ui.button(tr("Open")).clicked() {
                         open = Some(i);
                         ui.close();
                     }
-                    if ui.button(tr("Show in Finder")).clicked() {
-                        let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
-                        ui.close();
-                    }
+                    self.folder_menu(ui, &path);
                 });
             }
         }

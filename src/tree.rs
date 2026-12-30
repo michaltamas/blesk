@@ -33,6 +33,10 @@ struct Place {
 pub struct Tree {
     places: Vec<(&'static str, PathBuf)>,
     volumes: Vec<Folder>,
+    /// Folders a person added to Favorites.
+    pins: Vec<PathBuf>,
+    /// The folder the menu was opened on.
+    menu: Option<PathBuf>,
     open: HashSet<PathBuf>,
     children: HashMap<PathBuf, Vec<Folder>>,
     rows: Vec<Row>,
@@ -69,6 +73,8 @@ impl Tree {
         Self {
             places,
             volumes: Vec::new(),
+            pins: Vec::new(),
+            menu: None,
             open: HashSet::new(),
             children: HashMap::new(),
             rows: Vec::new(),
@@ -92,6 +98,11 @@ impl Tree {
 
     pub fn set_volumes(&mut self, v: Vec<Folder>) {
         self.volumes = v;
+        self.dirty = true;
+    }
+
+    pub fn set_pins(&mut self, pins: Vec<PathBuf>) {
+        self.pins = pins;
         self.dirty = true;
     }
 
@@ -119,6 +130,7 @@ impl Tree {
             .places
             .iter()
             .map(|p| &p.1)
+            .chain(&self.pins)
             .chain(self.volumes.iter().map(|v| &v.path))
             .filter(|r| path.starts_with(r))
             .max_by_key(|r| r.components().count())
@@ -142,6 +154,10 @@ impl Tree {
         let mut rows = vec![Row::Title(tr("Favorites"))];
         for (name, path) in &self.places {
             self.push(&mut rows, path, path, tr(name), 0);
+        }
+        for path in &self.pins {
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+            self.push(&mut rows, path, path, &name, 0);
         }
         if !self.volumes.is_empty() {
             rows.push(Row::Title(tr("Disks")));
@@ -288,6 +304,28 @@ impl App {
         }
     }
 
+    /// What can be done with a folder besides opening it.
+    pub fn folder_menu(&mut self, ui: &mut egui::Ui, path: &Path) {
+        let pinned = self.set.pins.iter().any(|p| p == path);
+        let own = self.tree.places.iter().any(|p| p.1 == path);
+        if !own && ui.button(if pinned { tr("Remove from Favorites") } else { tr("Add to Favorites") }).clicked() {
+            self.pin(path, !pinned);
+            ui.close();
+        }
+        if ui.button(tr("Show in Finder")).clicked() {
+            let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+            ui.close();
+        }
+    }
+
+    fn pin(&mut self, path: &Path, on: bool) {
+        self.set.pins.retain(|p| p != path);
+        if on {
+            self.set.pins.push(path.to_owned());
+        }
+        self.tree.set_pins(self.set.pins.clone());
+    }
+
     fn open_chosen(&mut self) {
         if std::mem::take(&mut self.tree.pending)
             && let Some(c) = &self.tree.cursor
@@ -341,6 +379,9 @@ impl App {
             pressed = resp.is_pointer_button_down_on() || resp.clicked();
             let p = ui.painter();
             let hover = resp.hover_pos().map(|q| ((q.y - rect.top()) / ROW) as usize);
+            if resp.secondary_clicked() {
+                self.tree.menu = hover.and_then(|i| self.tree.place(i)).map(|p| p.path.clone());
+            }
             let from = (view.top() / ROW).max(0.0) as usize;
             let to = ((view.bottom() / ROW) as usize + 1).min(self.tree.rows.len());
             for i in from..to {
@@ -399,7 +440,11 @@ impl App {
                     }
                 }
             }
+            resp
         });
+        if let Some(path) = self.tree.menu.clone() {
+            out.inner.context_menu(|ui| self.folder_menu(ui, &path));
+        }
         let id = ui.make_persistent_id("tree-view");
         ui.data_mut(|d| d.insert_temp(id, out.state.clamped_offset().y));
         self.tree.page = ((out.inner_rect.height() / ROW) as usize).saturating_sub(1).max(1);
@@ -525,6 +570,96 @@ mod tests {
         press(&mut app, &ctx, Some(Key::Tab));
         press(&mut app, &ctx, Some(Key::Tab));
         assert!(app.tree.focused);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folders_remember_their_place() {
+        let dir = std::env::temp_dir().join(format!("blesk-places-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        for n in 0..5 {
+            std::fs::write(dir.join(format!("b/{n}.jpg")), [n]).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Settings::default(), dir.join("b"), None);
+        app.keep_settings = true;
+        press(&mut app, &ctx, None);
+        app.choose(Some(3), false, false);
+        app.go_up();
+        press(&mut app, &ctx, None);
+        assert_eq!(app.selected.and_then(|s| app.shown_folders.get(s)).map(|f| f.name.as_str()), Some("b"), "the folder one came from");
+        app.go_back();
+        press(&mut app, &ctx, None);
+        assert_eq!(app.selected.and_then(|s| app.photo(s)).map(|i| i.name.as_str()), Some("3.jpg"));
+        // A folder in Favorites is saved with the settings and stands among the first ones.
+        app.pin(&dir.join("b"), true);
+        app.tree.rebuild();
+        let row = |app: &App| app.tree.rows.iter().position(|r| matches!(r, Row::Node { name, depth: 0, .. } if name == "b"));
+        assert_eq!(row(&app), Some(1 + app.tree.places.len()));
+        app.pin(&dir.join("b"), false);
+        app.tree.rebuild();
+        assert_eq!(row(&app), None);
+        // The same from the menu under the right button, on the only disk in the tree.
+        app.tree.set_volumes(vec![Folder { path: dir.clone(), ..app.shown_folders.first().cloned().unwrap_or_else(|| Folder { path: dir.clone(), name: "disk".into(), fold: "disk".into() }) }]);
+        press(&mut app, &ctx, None);
+        let last = app.tree.rows.iter().rposition(|r| matches!(r, Row::Node { depth: 0, .. })).unwrap();
+        let at = pos2(120.0, click_y(&app, last));
+        for (at, button) in [(at, egui::PointerButton::Secondary), (at + vec2(40.0, 18.0), egui::PointerButton::Primary)] {
+            for pressed in [true, false] {
+                let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))), ..Default::default() };
+                raw.events = vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE }];
+                ctx.run_ui(raw, |ui| app.show_browser(ui)).textures_delta.clear();
+            }
+            press(&mut app, &ctx, None);
+        }
+        assert_eq!(app.set.pins, [dir.clone()]);
+        // Nothing stays hidden after one click.
+        app.filter = crate::app::Filter::Edited;
+        app.refresh();
+        assert!(app.view.is_empty());
+        app.show_all();
+        assert_eq!(app.view.len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Texts on screen after these events.
+    fn seen(app: &mut App, ctx: &egui::Context, events: Vec<Event>) -> Vec<String> {
+        app.poll(ctx);
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| app.show_browser(ui));
+        out.textures_delta.clear();
+        std::thread::sleep(Duration::from_millis(15));
+        out.shapes.iter().filter_map(|s| if let Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect()
+    }
+
+    #[test]
+    fn day_shows_while_scrolling_and_settings_tell_the_room() {
+        let dir = std::env::temp_dir().join(format!("blesk-days-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..120 {
+            std::fs::write(dir.join(format!("{n}.jpg")), [n]).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let set = Settings { sort: crate::app::Sort::Modified, ..Settings::default() };
+        let mut app = App::new(&ctx, set, dir.clone(), None);
+        app.keep_settings = true;
+        press(&mut app, &ctx, None);
+        let today = crate::kit::date(app.view[0].modified);
+        let today = today.rsplit_once(' ').unwrap().0;
+        let day = |t: &[String]| t.iter().any(|t| t == today);
+        assert!(!day(&seen(&mut app, &ctx, vec![])), "nothing moves yet");
+        app.choose(Some(100), false, false);
+        app.reveal = true;
+        assert!((0..4).any(|_| day(&seen(&mut app, &ctx, vec![]))), "the day while the thumbnails move");
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(!day(&seen(&mut app, &ctx, vec![])), "and not after they stop");
+        // The gear in the corner.
+        let at = pos2(1200.0 - 22.0, 18.0);
+        for pressed in [true, false] {
+            seen(&mut app, &ctx, vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        assert!((0..60).any(|_| seen(&mut app, &ctx, vec![]).iter().any(|t| t.starts_with("Saved previews take"))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

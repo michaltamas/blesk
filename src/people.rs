@@ -6,7 +6,7 @@ use crate::content::picture;
 use crate::decode::Kind;
 use crate::kit::{self, ACCENT, BG, HOVER, PICKED, RAISED, TEXT, WEAK};
 use crate::lang::{self, tr, trf};
-use crate::scan::Item;
+use crate::scan::{Item, fold};
 use crate::{disk, mac};
 use eframe::egui::{self, Align2, Color32, Frame, Margin, Panel, Rect, ScrollArea, Sense, Stroke, pos2, vec2};
 use std::collections::{HashMap, HashSet};
@@ -52,6 +52,7 @@ struct Person {
     photos: HashSet<u64>,
     /// The largest face from the open folder.
     face: Face,
+    hidden: bool,
 }
 
 enum News {
@@ -90,8 +91,23 @@ pub struct View {
     groups: Vec<Group>,
     people: Vec<Person>,
     chosen: Option<String>,
+    /// Others chosen together with it.
+    also: Vec<String>,
+    /// Faces of strangers nobody wants to see here.
+    hidden: HashSet<String>,
+    /// Show the hidden ones too.
+    all: bool,
     typed: String,
-    names: Vec<(String, Vec<String>)>,
+    /// The list of known names under the field is open; `at` is the row chosen by arrows.
+    listed: bool,
+    at: Option<usize>,
+    /// The field gets the keyboard as soon as it is drawn.
+    write: bool,
+    /// Names before the last change and who was chosen then.
+    before: Option<(Names, String, Vec<String>)>,
+    /// For the check screenshot: chooses the first one without a name.
+    pub demo: bool,
+    names: Names,
     pics: HashMap<String, Option<egui::TextureHandle>>,
     drawn: (Sender<Drawn>, Receiver<Drawn>),
     drawing: usize,
@@ -99,6 +115,27 @@ pub struct View {
 
 fn folder() -> Option<PathBuf> {
     Some(disk::support_dir()?.join("People"))
+}
+
+type Names = Vec<(String, Vec<String>)>;
+
+/// Known names for what is being typed: those with most photos first, and those where a word begins with it before the rest.
+/// `own` is the present name of the person.
+fn offer(names: &[(String, Vec<String>)], typed: &str, own: &str) -> Vec<String> {
+    let asked = fold(typed.trim());
+    // Nothing has been typed yet.
+    let all = asked.is_empty() || typed.trim() == own;
+    let mut out: Vec<_> = names
+        .iter()
+        .filter(|n| n.0 != own)
+        .filter_map(|(n, faces)| {
+            let f = fold(n);
+            let begins = f.starts_with(&asked) || f.split_whitespace().any(|w| w.starts_with(&asked));
+            (all || f.contains(&asked)).then_some((!all && !begins, std::cmp::Reverse(faces.len()), n))
+        })
+        .collect();
+    out.sort();
+    out.into_iter().map(|o| o.2.clone()).collect()
 }
 
 /// Names with the faces they were given to: the marks of groups may change when photos are added.
@@ -109,12 +146,34 @@ fn load_names(dir: &Path) -> Vec<(String, Vec<String>)> {
 
 fn save_names(dir: &Path, names: &[(String, Vec<String>)]) -> bool {
     let text: String = names.iter().map(|(n, f)| format!("{n}\t{}\n", f.join(" "))).collect();
+    save(dir, "names.txt", &text)
+}
+
+fn save(dir: &Path, file: &str, text: &str) -> bool {
     let mut ok = std::fs::create_dir_all(dir).is_ok();
-    disk::write_safely(&dir.join("names.txt"), |p| {
-        ok &= std::fs::write(p, &text).is_ok();
+    disk::write_safely(&dir.join(file), |p| {
+        ok &= std::fs::write(p, text).is_ok();
         ok
     });
     ok
+}
+
+fn load_hidden(dir: &Path) -> HashSet<String> {
+    std::fs::read_to_string(dir.join("hidden.txt")).unwrap_or_default().lines().map(str::to_owned).collect()
+}
+
+/// Names of people in every photo, without looking for faces again. The mark of a face holds the photo it is in.
+pub fn who() -> HashMap<u64, Vec<String>> {
+    let mut all: HashMap<u64, Vec<String>> = HashMap::new();
+    for (name, faces) in folder().map(|d| load_names(&d)).unwrap_or_default() {
+        for photo in faces.iter().filter_map(|f| u64::from_str_radix(f.split('_').find(|p| p.len() == 16)?, 16).ok()) {
+            let names = all.entry(photo).or_default();
+            if !names.contains(&name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    all
 }
 
 /// The name most of the named faces in the group have.
@@ -129,7 +188,7 @@ fn name_of(faces: &[Face], names: &HashMap<&str, &str>) -> Option<String> {
 }
 
 /// People in the open folder. `shown` leads from every photo to the one that stands for it in the list.
-fn gather(groups: &[Group], names: &[(String, Vec<String>)], shown: &HashMap<u64, u64>) -> Vec<Person> {
+fn gather(groups: &[Group], names: &[(String, Vec<String>)], hidden: &HashSet<String>, shown: &HashMap<u64, u64>) -> Vec<Person> {
     let by_face: HashMap<&str, &str> = names.iter().flat_map(|(n, f)| f.iter().map(move |f| (f.as_str(), n.as_str()))).collect();
     let mut all: HashMap<String, Person> = HashMap::new();
     for (mark, faces) in groups {
@@ -143,6 +202,7 @@ fn gather(groups: &[Group], names: &[(String, Vec<String>)], shown: &HashMap<u64
                 name: name.clone().unwrap_or_default(),
                 photos: HashSet::new(),
                 face: f.clone(),
+                hidden: name.is_none() && faces.iter().any(|f| hidden.contains(&f.id)),
             });
             p.photos.insert(*photo);
             if f.area[2] * f.area[3] > p.face.area[2] * p.face.area[3] {
@@ -290,7 +350,15 @@ impl View {
             groups: Vec::new(),
             people: Vec::new(),
             chosen: None,
+            also: Vec::new(),
+            hidden: folder().map(|d| load_hidden(&d)).unwrap_or_default(),
+            all: false,
             typed: String::new(),
+            listed: false,
+            at: None,
+            write: false,
+            before: None,
+            demo: false,
             names: folder().map(|d| load_names(&d)).unwrap_or_default(),
             pics: HashMap::new(),
             drawn: channel(),
@@ -318,15 +386,27 @@ impl View {
 
     pub fn holds(&self, i: &Item) -> bool {
         let Some(c) = &self.chosen else { return true };
-        self.people.iter().find(|p| p.key == *c).is_none_or(|p| p.photos.contains(&i.id))
+        let mut some = self.people.iter().filter(|p| p.key == *c || self.also.contains(&p.key)).peekable();
+        some.peek().is_none() || some.any(|p| p.photos.contains(&i.id))
     }
 
     /// Gives the person a name; an empty one takes it away.
     fn rename(&mut self, key: &str, name: &str) -> bool {
-        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The same name written with other capitals is the same person.
+        if let Some(n) = self.names.iter().find(|n| n.0 != key && n.0.to_lowercase() == name.to_lowercase()) {
+            name.clone_from(&n.0);
+        }
+        let before = self.names.clone();
         let by_face: HashMap<&str, &str> = self.names.iter().flat_map(|(n, f)| f.iter().map(move |f| (f.as_str(), n.as_str()))).collect();
-        let mine = |g: &Group| name_of(&g.1, &by_face).unwrap_or_else(|| format!("\t{}", g.0)) == key;
-        let faces: HashSet<String> = self.groups.iter().filter(|g| mine(g)).flat_map(|g| g.1.iter().map(|f| f.id.clone())).collect();
+        let mine = |g: &Group| {
+            let k = name_of(&g.1, &by_face).unwrap_or_else(|| format!("\t{}", g.0));
+            k == key || self.also.contains(&k)
+        };
+        let faces: HashSet<String> = self.groups.iter().filter(|g| mine(g)).flat_map(|g| g.1.iter().map(|f| f.id.clone()))
+            // A name belongs to its faces from other folders too.
+            .chain(self.names.iter().filter(|n| n.0 == key || self.also.contains(&n.0)).flat_map(|n| n.1.iter().cloned()))
+            .collect();
         for (_, f) in &mut self.names {
             f.retain(|f| !faces.contains(f));
         }
@@ -337,8 +417,185 @@ impl View {
             }
         }
         self.names.retain(|n| !n.1.is_empty());
+        self.before = Some((before, key.to_owned(), std::mem::take(&mut self.also)));
+        self.typed.clone_from(&name);
         self.chosen = (!name.is_empty()).then_some(name);
         folder().is_some_and(|d| save_names(&d, &self.names))
+    }
+
+    /// Takes the last change of a name back, people joined by mistake come apart again.
+    fn take_back(&mut self) -> bool {
+        let Some((names, key, also)) = self.before.take() else { return true };
+        (self.names, self.also) = (names, also);
+        self.typed = if key.starts_with('\t') { String::new() } else { key.clone() };
+        self.chosen = Some(key);
+        folder().is_some_and(|d| save_names(&d, &self.names))
+    }
+
+    fn choose(&mut self, person: Option<(String, String)>) {
+        let (key, name) = person.unzip();
+        // One without a name is chosen mostly to get it.
+        self.write = name.as_ref().is_some_and(String::is_empty);
+        (self.chosen, self.typed) = (key, name.unwrap_or_default());
+        (self.listed, self.at, self.before) = (false, None, None);
+        self.also.clear();
+    }
+
+    /// Adds a person to the chosen ones or takes them out.
+    fn choose_also(&mut self, key: String, name: String) {
+        match &self.chosen {
+            None => return self.choose(Some((key, name))),
+            Some(c) if *c == key => {
+                // The next one takes its place.
+                let next = self.also.pop();
+                let left = std::mem::take(&mut self.also);
+                let name = next.as_ref().and_then(|n| self.people.iter().find(|p| p.key == *n)).map(|p| p.name.clone());
+                self.choose(next.zip(name));
+                self.also = left;
+                return;
+            }
+            Some(_) => {}
+        }
+        match self.also.iter().position(|k| *k == key) {
+            Some(n) => drop(self.also.remove(n)),
+            None => {
+                self.also.push(key);
+                // They are probably all the one who already has a name.
+                if self.typed.trim().is_empty() {
+                    self.typed = name;
+                }
+            }
+        }
+        (self.write, self.at, self.before) = (true, None, None);
+    }
+
+    /// Another look at the faces gives groups other marks and sometimes other faces. The chosen ones stay chosen,
+    /// so that a name being written is not lost.
+    fn regroup(&mut self, new: Vec<Group>) {
+        let old = std::mem::replace(&mut self.groups, new);
+        for key in self.chosen.iter_mut().chain(&mut self.also) {
+            let Some(was) = key.strip_prefix('\t').and_then(|k| old.iter().find(|g| g.0 == k)) else { continue };
+            let ids: HashSet<&str> = was.1.iter().map(|f| f.id.as_str()).collect();
+            let shared = |g: &Group| g.1.iter().filter(|f| ids.contains(f.id.as_str())).count();
+            if let Some(g) = self.groups.iter().max_by_key(|g| shared(g)).filter(|g| shared(g) > 0) {
+                *key = format!("\t{}", g.0);
+            }
+        }
+        let chosen = self.chosen.clone();
+        let mut seen = HashSet::new();
+        self.also.retain(|k| Some(k) != chosen.as_ref() && seen.insert(k.clone()));
+    }
+
+    /// New photos of a person with a name: their faces get it too, so the person is found by name everywhere and
+    /// stays together when the system groups faces differently.
+    fn learn(&mut self) -> bool {
+        let by_face: HashMap<&str, &str> = self.names.iter().flat_map(|(n, f)| f.iter().map(move |f| (f.as_str(), n.as_str()))).collect();
+        let mut new: HashMap<String, Vec<String>> = HashMap::new();
+        for (_, faces) in &self.groups {
+            if let Some(n) = name_of(faces, &by_face) {
+                new.entry(n).or_default().extend(faces.iter().filter(|f| !by_face.contains_key(f.id.as_str())).map(|f| f.id.clone()));
+            }
+        }
+        new.retain(|_, f| !f.is_empty());
+        let any = !new.is_empty();
+        for (n, faces) in &mut self.names {
+            faces.extend(new.remove(n).unwrap_or_default());
+        }
+        any
+    }
+
+    /// Hides a stranger or shows them again.
+    fn hide(&mut self, key: &str, hide: bool) -> bool {
+        for (_, faces) in self.groups.iter().filter(|g| key.strip_prefix('\t') == Some(&g.0)) {
+            for f in faces {
+                if hide { self.hidden.insert(f.id.clone()) } else { self.hidden.remove(&f.id) };
+            }
+        }
+        if hide && self.chosen.as_deref() == Some(key) {
+            self.choose(None);
+        }
+        self.also.retain(|k| k != key);
+        let mut all: Vec<_> = self.hidden.iter().map(String::as_str).collect();
+        all.sort_unstable();
+        folder().is_some_and(|d| save(&d, "hidden.txt", &all.join("\n")))
+    }
+
+    /// The field with a name and the list of known names under it. Returns the name to be given.
+    fn name_field(&mut self, ui: &mut egui::Ui, own: &str) -> Option<String> {
+        use egui::{Key, Modifiers};
+        let id = ui.scope_id().with("name");
+        let names = if self.listed { offer(&self.names, &self.typed, own) } else { Vec::new() };
+        let last = names.len().saturating_sub(1);
+        let mut moved = false;
+        if !names.is_empty() && ui.memory(|m| m.has_focus(id)) {
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                (self.at, moved) = (Some(self.at.map_or(0, |a| (a + 1).min(last))), true);
+            }
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                (self.at, moved) = (self.at.and_then(|a| a.checked_sub(1)), true);
+            }
+        }
+        let e = ui.add(egui::TextEdit::singleline(&mut self.typed).id(id).hint_text(tr("Name of the person")).desired_width(200.0));
+        if std::mem::take(&mut self.write) {
+            e.request_focus();
+            self.listed = true;
+        }
+        if e.gained_focus() || e.clicked() || e.changed() {
+            (self.listed, self.at) = (true, None);
+        }
+        if e.lost_focus() {
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                self.listed = false;
+                return Some(self.at.take().and_then(|a| names.get(a).cloned()).unwrap_or_else(|| self.typed.clone()));
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Tab)) {
+                self.listed = false;
+            }
+        }
+        if !self.listed || names.is_empty() {
+            return None;
+        }
+        let mut picked = None;
+        let list = egui::Area::new(id.with("list")).order(egui::Order::Foreground).fixed_pos(e.rect.left_bottom() + vec2(0.0, 4.0)).show(ui.ctx(), |ui| {
+            Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(e.rect.width().max(200.0));
+                ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for (n, name) in names.iter().enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                        let on = self.at == Some(n);
+                        if on && moved {
+                            resp.scroll_to_me(None);
+                        }
+                        if !ui.is_rect_visible(r) {
+                            continue;
+                        }
+                        if on || resp.hovered() {
+                            ui.painter().rect_filled(r, 4.0, if on { PICKED } else { HOVER });
+                        }
+                        let round = Rect::from_center_size(pos2(r.left() + 19.0, r.center().y), vec2(28.0, 28.0));
+                        // The face is known only of those who are in the open folder.
+                        let face = self.people.iter().find(|p| p.name == *name).and_then(|p| self.pics.get(&p.face.id)?.as_ref());
+                        match face {
+                            Some(t) => egui::Image::new((t.id(), round.size())).corner_radius(14).paint_at(ui, round),
+                            None => {
+                                ui.painter().circle_filled(round.center(), 14.0, RAISED);
+                                let first = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                                ui.painter().text(round.center(), Align2::CENTER_CENTER, first, kit::font(13.0), WEAK);
+                            }
+                        }
+                        kit::text_in(ui.painter(), r.with_min_x(r.left() + 42.0).with_max_x(r.right() - 6.0), Align2::LEFT_CENTER, name, 13.0, TEXT);
+                        if resp.clicked() {
+                            picked = Some(name.clone());
+                        }
+                    }
+                });
+            });
+        });
+        let outside = |p: egui::Pos2| !list.response.rect.contains(p) && !e.rect.contains(p);
+        if picked.is_some() || ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(outside)) {
+            self.listed = false;
+        }
+        picked
     }
 }
 
@@ -356,10 +613,15 @@ impl App {
         let Some(v) = &mut self.people else { return };
         let mut shown: HashMap<u64, u64> = self.items.iter().map(|i| (i.id, i.id)).collect();
         shown.extend(self.pairs.iter().map(|(front, behind)| (behind.id, *front)));
-        v.people = gather(&v.groups, &v.names, &shown);
-        if v.chosen.as_ref().is_some_and(|c| !v.people.iter().any(|p| p.key == *c)) {
-            v.chosen = None;
+        v.people = gather(&v.groups, &v.names, &v.hidden, &shown);
+        if v.demo && v.chosen.is_none() {
+            let first = v.people.iter().find(|p| p.name.is_empty() && !p.hidden).map(|p| (p.key.clone(), String::new()));
+            v.choose(first);
         }
+        if v.chosen.as_ref().is_some_and(|c| !v.people.iter().any(|p| p.key == *c)) {
+            v.choose(None);
+        }
+        v.also.retain(|k| v.people.iter().any(|p| p.key == *k));
         if self.viewer.is_none() {
             self.refresh();
         }
@@ -401,12 +663,12 @@ impl App {
                 ctx.request_repaint();
             });
         }
-        let mut found = false;
+        let mut new = None;
         if let Some(j) = &v.job {
             loop {
                 match j.inbox.try_recv() {
                     Ok(News::Left(n)) => v.left = n,
-                    Ok(News::Found(g)) => (v.groups, found) = (g, true),
+                    Ok(News::Found(g)) => new = Some(g),
                     Ok(News::Failed) => v.failed = true,
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(_) => {
@@ -416,7 +678,13 @@ impl App {
                 }
             }
         }
-        if found {
+        if let Some(g) = new {
+            v.regroup(g);
+            if v.learn() {
+                // When it can't be saved, the names are learned again next time.
+                let _ = folder().is_some_and(|d| save_names(&d, &v.names));
+            }
+            self.who = None;
             self.regather();
         }
         self.draw_faces(ctx);
@@ -427,7 +695,7 @@ impl App {
         if v.drawing > 0 {
             return;
         }
-        let faces: Vec<Face> = v.people.iter().map(|p| &p.face).filter(|f| !v.pics.contains_key(&f.id)).take(12).cloned().collect();
+        let faces: Vec<Face> = v.people.iter().filter(|p| v.all || !p.hidden).map(|p| &p.face).filter(|f| !v.pics.contains_key(&f.id)).take(12).cloned().collect();
         if faces.is_empty() {
             return;
         }
@@ -454,6 +722,7 @@ impl App {
     fn forget_people(&mut self) {
         // Ends the helper first, so that it does not write into what is being deleted.
         self.people = None;
+        self.who = None;
         self.set.people = false;
         let gone = folder().is_none_or(|d| !d.exists() || std::fs::remove_dir_all(d).is_ok());
         self.say(if gone { tr("Faces and names are deleted") } else { tr("The faces couldn't be deleted") }.to_owned());
@@ -482,17 +751,17 @@ impl App {
 
     fn people_head(&mut self, ui: &mut egui::Ui) {
         let Some(v) = &mut self.people else { return };
-        let (mut name, mut forget) = (None, false);
+        let (mut name, mut back, mut forget) = (None, false, false);
         ui.horizontal(|ui| {
-            let chosen = v.chosen.as_ref().and_then(|c| v.people.iter().find(|p| p.key == *c));
-            if let Some(p) = chosen {
-                let e = ui.add(egui::TextEdit::singleline(&mut v.typed).hint_text(tr("Name of the person")).desired_width(200.0));
-                let enter = e.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let save = v.typed.trim() != p.name && ui.button(tr("Save")).clicked();
-                if enter || save {
-                    name = Some((p.key.clone(), v.typed.clone()));
-                }
-                ui.label(egui::RichText::new(tr("Two groups with the same name join into one")).size(12.0).color(WEAK));
+            let chosen = v.chosen.as_ref().and_then(|c| v.people.iter().find(|p| p.key == *c)).map(|p| (p.key.clone(), p.name.clone()));
+            if let Some((key, own)) = chosen {
+                let given = v.name_field(ui, &own);
+                let join = !v.also.is_empty();
+                let label = if join { tr("Join into one") } else { tr("Save") };
+                let save = (join && !v.typed.trim().is_empty() || !join && v.typed.trim() != own) && ui.button(label).clicked();
+                name = given.or_else(|| save.then(|| v.typed.clone())).filter(|n| if join { !n.trim().is_empty() } else { n.trim() != own }).map(|n| (key, n));
+                back = v.before.is_some() && ui.button(tr("Undo")).clicked();
+                ui.label(egui::RichText::new(if join { trf("{} chosen, one name joins them", &[&(v.also.len() + 1)]) } else { tr("⌘ click chooses more faces of the same person").to_owned() }).size(12.0).color(WEAK));
             } else {
                 let t = if v.failed {
                     tr("People couldn't be found").to_owned()
@@ -510,12 +779,22 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let b = ui.small_button("…");
                 egui::Popup::menu(&b).show(|ui| {
+                    let many = v.people.iter().filter(|p| p.hidden).count();
+                    if many > 0 {
+                        ui.checkbox(&mut v.all, trf("Show hidden people ({})", &[&many]));
+                        ui.separator();
+                    }
                     forget = ui.button(tr("Delete all faces and names")).clicked();
                 });
             });
         });
-        if let Some((key, n)) = name {
-            let ok = v.rename(&key, &n);
+        if back || name.is_some() {
+            v.listed = false;
+            let ok = match name {
+                Some((key, n)) => v.rename(&key, &n),
+                None => v.take_back(),
+            };
+            self.who = None;
             self.regather();
             if !ok {
                 self.say(tr("The name couldn't be saved").to_owned());
@@ -531,24 +810,24 @@ impl App {
         if v.people.is_empty() {
             return;
         }
-        let mut pick = None;
+        let (mut pick, mut more, mut hide) = (None, None, None);
         ui.add_space(4.0);
         ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                for p in &v.people {
+                for p in v.people.iter().filter(|p| v.all || !p.hidden) {
                     let (r, resp) = ui.allocate_exact_size(vec2(82.0, 104.0), Sense::click());
                     if !ui.is_rect_visible(r) {
                         continue;
                     }
-                    let on = v.chosen.as_ref() == Some(&p.key);
+                    let on = v.chosen.as_ref() == Some(&p.key) || v.also.contains(&p.key);
                     if on || resp.hovered() {
                         ui.painter().rect_filled(r, 6.0, if on { PICKED } else { HOVER });
                     }
                     let c = pos2(r.center().x, r.top() + 36.0);
                     let round = Rect::from_center_size(c, vec2(64.0, 64.0));
                     match v.pics.get(&p.face.id).and_then(Option::as_ref) {
-                        Some(t) => egui::Image::new((t.id(), round.size())).corner_radius(32).paint_at(ui, round),
+                        Some(t) => egui::Image::new((t.id(), round.size())).corner_radius(32).tint(Color32::from_white_alpha(if p.hidden { 70 } else { 255 })).paint_at(ui, round),
                         None => {
                             ui.painter().circle_filled(c, 32.0, RAISED);
                         }
@@ -557,18 +836,36 @@ impl App {
                         ui.painter().circle_stroke(c, 32.5, Stroke::new(2.0, ACCENT));
                     }
                     let line = |y: f32| Rect::from_center_size(pos2(r.center().x, r.top() + y), vec2(78.0, 14.0));
-                    let name = if p.name.is_empty() { tr("No name") } else { &p.name };
+                    let name = if p.hidden { tr("Hidden") } else if p.name.is_empty() { tr("No name") } else { &p.name };
                     kit::text_in(ui.painter(), line(79.0), Align2::CENTER_CENTER, name, 12.0, if p.name.is_empty() { WEAK } else { TEXT });
                     kit::text_in(ui.painter(), line(94.0), Align2::CENTER_CENTER, &lang::count(p.photos.len(), "photo|photos"), 11.0, Color32::from_gray(120));
-                    if resp.clicked() {
-                        pick = Some((!on).then(|| (p.key.clone(), p.name.clone())));
+                    if resp.clicked() && ui.input(|i| i.modifiers.command) {
+                        more = Some((p.key.clone(), p.name.clone()));
+                    } else if resp.clicked() {
+                        let only = on && v.also.is_empty();
+                        pick = Some((!only).then(|| (p.key.clone(), p.name.clone())));
+                    }
+                    if p.name.is_empty() {
+                        resp.context_menu(|ui| {
+                            if ui.button(if p.hidden { tr("Show again") } else { tr("Hide this person") }).clicked() {
+                                hide = Some((p.key.clone(), !p.hidden));
+                            }
+                        });
                     }
                 }
             });
         });
-        if let Some(p) = pick {
-            let (key, name) = p.unzip();
-            (v.chosen, v.typed) = (key, name.unwrap_or_default());
+        if let Some((key, h)) = hide {
+            let ok = v.hide(&key, h);
+            self.regather();
+            self.say(if !ok { tr("The name couldn't be saved") } else if h { tr("Hidden, the … menu on the right shows hidden people again") } else { tr("Shown again") });
+            return;
+        }
+        if pick.is_some() || more.is_some() {
+            match more {
+                Some((key, name)) => v.choose_also(key, name),
+                None => v.choose(pick.flatten()),
+            }
             self.reset_scroll = true;
             self.refresh();
         }
@@ -599,37 +896,128 @@ mod tests {
         ];
         // Photo 2 is hidden behind 5, photo 9 is elsewhere.
         let shown = HashMap::from([(1, 1), (2, 5), (3, 3), (4, 4)]);
-        let all = gather(&groups, &[], &shown);
+        let all = gather(&groups, &[], &HashSet::new(), &shown);
         assert_eq!(all.len(), 1, "those from a single photo are left out");
         assert_eq!((&all[0].photos, all[0].face.id.as_str()), (&HashSet::from([1, 5]), "b"));
         // The same name joins two groups.
         let names = vec![("Eva".to_owned(), vec!["a".to_owned(), "d".to_owned()])];
-        let all = gather(&groups, &names, &shown);
+        let all = gather(&groups, &names, &HashSet::new(), &shown);
         assert_eq!((all.len(), all[0].name.as_str(), all[0].photos.len()), (1, "Eva", 3));
     }
 
     #[test]
     fn names_stay_with_faces() {
+        // What a failed run left behind.
+        let _ = std::fs::remove_dir_all(folder().unwrap());
         let mut v = View::new();
         v.groups = vec![("1".into(), vec![face("a", 1, 0.1), face("b", 2, 0.1)]), ("2".into(), vec![face("c", 3, 0.1)])];
         assert!(v.rename("\t1", "  Eva   Malá "));
         assert_eq!(v.chosen.as_deref(), Some("Eva Malá"));
         assert!(v.rename("\t2", "Eva Malá"));
         assert_eq!((v.names.len(), v.names[0].1.len()), (1, 3));
+        // People joined by mistake come apart again; other capitals are not another person.
+        assert!(v.take_back());
+        assert_eq!((v.chosen.as_deref(), v.names[0].1.len()), (Some("\t2"), 2));
+        assert!(v.rename("\t2", "eva malá"));
+        assert_eq!((v.names.len(), v.names[0].1.len(), v.chosen.as_deref()), (1, 3, Some("Eva Malá")));
+        // Several chosen faces get one name at once, and it can be taken back.
+        v.rename("Eva Malá", "");
+        v.choose_also("\t1".into(), String::new());
+        v.choose_also("\t2".into(), String::new());
+        assert!(v.rename("\t1", "Eva Malá") && v.also.is_empty() && v.names[0].1.len() == 3);
+        assert!(v.take_back() && v.names.is_empty() && v.also == ["\t2"]);
+        assert!(v.rename("\t1", "Eva Malá"));
+        // A new photo of hers learns the name; a stranger can be hidden and stays so.
+        v.groups[0].1.push(face("face_00000000000000ff_0_AB", 255, 0.1));
+        v.groups.push(("3".into(), vec![face("s", 4, 0.1), face("t", 5, 0.1)]));
+        assert!(v.learn() && !v.learn());
+        assert!(save_names(&folder().unwrap(), &v.names));
+        assert_eq!(who(), HashMap::from([(255, vec!["Eva Malá".to_owned()])]));
+        assert!(v.hide("\t3", true));
+        let all = gather(&v.groups, &v.names, &load_hidden(&folder().unwrap()), &HashMap::from([(1, 1), (4, 4), (5, 5)]));
+        assert_eq!(all.iter().map(|p| (p.name.as_str(), p.hidden)).collect::<Vec<_>>(), [("", true), ("Eva Malá", false)]);
+        assert!(v.hide("\t3", false) && load_hidden(&folder().unwrap()).is_empty());
+        v.groups.pop();
+        v.groups[0].1.pop();
+        // A name being written survives another look at the faces.
+        let mut w = View::new();
+        w.names.clear();
+        w.groups = vec![("1".into(), vec![face("a", 1, 0.1), face("b", 2, 0.1)]), ("2".into(), vec![face("c", 3, 0.1)])];
+        w.choose(Some(("\t1".into(), String::new())));
+        w.typed = "Ev".into();
+        w.regroup(vec![("1".into(), vec![face("c", 3, 0.1)]), ("9".into(), vec![face("b", 2, 0.1), face("d", 4, 0.1)])]);
+        assert_eq!((w.chosen.as_deref(), w.typed.as_str()), (Some("\t9"), "Ev"));
         // After adding photos the group has another mark, the name stays.
         v.groups[0].0 = "77".into();
         let dir = folder().unwrap();
-        assert_eq!(gather(&v.groups, &load_names(&dir), &HashMap::from([(1, 1), (2, 2), (3, 3)]))[0].name, "Eva Malá");
+        assert_eq!(gather(&v.groups, &load_names(&dir), &HashSet::new(), &HashMap::from([(1, 1), (2, 2), (3, 3)]))[0].name, "Eva Malá");
         assert!(v.rename("Eva Malá", ""));
         assert!(v.names.is_empty() && load_names(&dir).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The way a person does it: with the mouse, with arrows and by writing.
+    #[test]
+    fn name_is_picked_from_the_list() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let mut v = View::new();
+        v.names = [("Eva", 5), ("Tomáš", 2), ("Ivan", 1)].map(|(n, f)| (n.to_owned(), vec![String::new(); f])).into();
+        let mut frame = |v: &mut View, events: Vec<Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), events, ..Default::default() };
+            let mut got = None;
+            let _ = ctx.run_ui(input, |ui| got = got.take().or(v.name_field(ui, "")));
+            got
+        };
+        let key = |key| vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }];
+        let open = |v: &mut View, frame: &mut dyn FnMut(&mut View, Vec<Event>) -> Option<String>| {
+            v.choose(Some(("\t1".into(), String::new())));
+            (0..3).for_each(|_| assert_eq!(frame(v, vec![]), None));
+            assert!(v.listed, "it opens for one without a name");
+        };
+        // Arrows and Enter.
+        open(&mut v, &mut frame);
+        frame(&mut v, key(Key::ArrowDown));
+        frame(&mut v, key(Key::ArrowDown));
+        assert_eq!(frame(&mut v, key(Key::Enter)).as_deref(), Some("Tomáš"));
+        // The beginning of a name written without diacritics.
+        open(&mut v, &mut frame);
+        frame(&mut v, vec![Event::Text("tom".into())]);
+        frame(&mut v, key(Key::ArrowDown));
+        assert_eq!(frame(&mut v, key(Key::Enter)).as_deref(), Some("Tomáš"));
+        // A new name stays as it was written.
+        open(&mut v, &mut frame);
+        frame(&mut v, vec![Event::Text("Iva".into())]);
+        assert_eq!(frame(&mut v, key(Key::Enter)).as_deref(), Some("Iva"));
+        // A click into the list, and one outside that only closes it.
+        let press = |at, pressed| vec![Event::PointerMoved(at), Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }];
+        for (at, name) in [(pos2(60.0, 90.0), Some("Tomáš")), (pos2(700.0, 500.0), None)] {
+            open(&mut v, &mut frame);
+            frame(&mut v, vec![Event::PointerMoved(at)]);
+            let down = frame(&mut v, press(at, true));
+            let up = frame(&mut v, press(at, false));
+            assert_eq!(down.or(up).as_deref(), name);
+            assert!(!v.listed);
+        }
+    }
+
+    #[test]
+    fn known_names_are_offered() {
+        let names: Names = [("Ján Malý", 1), ("Eva Malá", 5), ("Tomáš", 2), ("Žofia", 9)].map(|(n, f)| (n.to_owned(), vec![String::new(); f])).into();
+        assert_eq!(offer(&names, "", ""), ["Žofia", "Eva Malá", "Tomáš", "Ján Malý"]);
+        assert_eq!(offer(&names, "mal", ""), ["Eva Malá", "Ján Malý"]);
+        assert_eq!(offer(&names, " zof", ""), ["Žofia"]);
+        // Those where it is only inside a word come last, and nobody is offered their own name.
+        assert_eq!(offer(&names, "a", ""), ["Žofia", "Eva Malá", "Tomáš", "Ján Malý"].map(str::to_owned));
+        assert_eq!(offer(&names, "Tomáš", "Tomáš"), ["Žofia", "Eva Malá", "Ján Malý"]);
+        assert!(offer(&names, "xyz", "").is_empty());
     }
 
     #[test]
     fn edited_photo_stays_with_its_person() {
         let mut v = View::new();
         v.groups = vec![("1".into(), vec![face("a", 1, 0.1), face("b", 2, 0.3)])];
-        v.people = gather(&v.groups, &[], &HashMap::from([(1, 1), (2, 2)]));
+        v.people = gather(&v.groups, &[], &HashSet::new(), &HashMap::from([(1, 1), (2, 2)]));
         v.carry(2, 7);
         assert_eq!((&v.people[0].photos, v.people[0].face.photo, v.groups[0].1[1].photo), (&HashSet::from([1, 7]), 7, 7));
     }

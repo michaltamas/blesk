@@ -823,7 +823,7 @@ impl App {
         let (mut go, mut stop) = (false, false);
         let list: Vec<_> =
             r.files.iter().map(|i| (i.clone(), self.meta.get(&i.id).and_then(|m| m.taken.clone()))).collect();
-        let modal = egui::Modal::new(egui::Id::unique("rename-many")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("rename-many")).frame(kit::dialog(ctx, 22.0)).show(ctx, |ui| {
             ui.set_width(420.0);
             let title = trf("Rename: {}", &[&lang::count(r.many.len(), "photo|photos")]);
             ui.label(egui::RichText::new(title).size(15.0).strong());
@@ -879,7 +879,7 @@ impl App {
         } else if let Some(mut r) = self.renaming.take() {
             let mut go = false;
             let mut stop = false;
-            let modal = egui::Modal::new(egui::Id::unique("rename")).show(ctx, |ui| {
+            let modal = egui::Modal::new(egui::Id::unique("rename")).frame(kit::dialog(ctx, 22.0)).show(ctx, |ui| {
                 ui.set_width(360.0);
                 ui.label(egui::RichText::new(tr("Rename photo")).size(15.0).strong());
                 ui.add_space(6.0);
@@ -924,7 +924,7 @@ impl App {
         self.words_window(ctx);
         if let Some(items) = self.clearing.take() {
             let (mut go, mut stop) = (false, false);
-            let modal = egui::Modal::new(egui::Id::unique("clear")).show(ctx, |ui| {
+            let modal = egui::Modal::new(egui::Id::unique("clear")).frame(kit::dialog(ctx, 22.0)).show(ctx, |ui| {
                 ui.set_width(400.0);
                 ui.label(egui::RichText::new(tr("Clear away rejected photos?")).size(15.0).strong());
                 ui.add_space(4.0);
@@ -951,7 +951,7 @@ impl App {
         }
         if let Some((items, bin)) = self.doomed.take() {
             let (mut go, mut stop) = (false, false);
-            let modal = egui::Modal::new(egui::Id::unique("erase")).show(ctx, |ui| {
+            let modal = egui::Modal::new(egui::Id::unique("erase")).frame(kit::dialog(ctx, 22.0)).show(ctx, |ui| {
                 ui.set_width(400.0);
                 ui.label(egui::RichText::new(tr("Delete the photo permanently?")).size(15.0).strong());
                 ui.add_space(4.0);
@@ -1057,17 +1057,21 @@ impl App {
         if !self.help {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::unique("help")).show(ctx, |ui| {
-            ui.label(egui::RichText::new(tr("Keyboard shortcuts")).size(16.0).strong());
-            ui.add_space(8.0);
+        // In a small window the room between things gives way first.
+        let size = ctx.content_rect().size();
+        let room = ((size.x - 830.0) / 250.0).min((size.y - 420.0) / 270.0).clamp(0.2, 1.0);
+        let modal = egui::Modal::new(egui::Id::unique("help")).frame(kit::dialog(ctx, 30.0 * room)).show(ctx, |ui| {
+            ui.label(egui::RichText::new(tr("Keyboard shortcuts")).size(20.0).strong());
+            ui.add_space(24.0 * room);
             ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 44.0 * room;
                 let parts: [(&str, &[(&str, &'static str)]); 3] =
                     [(tr("Browser"), &BROWSING), (tr("Everywhere"), &BOTH), (tr("Open photo"), &VIEWING)];
                 for (n, (title, rows)) in parts.into_iter().enumerate() {
                     ui.vertical(|ui| {
-                        ui.set_width(270.0);
-                        ui.label(egui::RichText::new(title).color(kit::ACCENT));
-                        egui::Grid::new(("help", n)).num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
+                        ui.label(egui::RichText::new(title).size(14.0).color(kit::ACCENT));
+                        ui.add_space(12.0 * room);
+                        egui::Grid::new(("help", n)).num_columns(2).spacing([22.0 * room, 5.0 + 8.0 * room]).show(ui, |ui| {
                             for (key, what) in rows {
                                 let key = key.replace("click", tr("click"));
                                 ui.label(egui::RichText::new(key).strong());
@@ -1078,7 +1082,8 @@ impl App {
                     });
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(24.0 * room);
+            ui.spacing_mut().button_padding = egui::vec2(20.0, 7.0);
             ui.button(tr("Close")).clicked()
         });
         if modal.inner || modal.should_close() {

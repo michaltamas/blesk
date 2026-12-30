@@ -149,6 +149,7 @@ pub fn hit(
     meta: &HashMap<u64, Meta>,
     contents: &HashMap<u64, Content>,
     places: &HashMap<&Path, String>,
+    who: &HashMap<u64, Vec<String>>,
 ) -> bool {
     if words.is_empty() {
         return true;
@@ -157,11 +158,12 @@ pub fn hit(
     let place = i.path.parent().and_then(|p| places.get(p)).map_or("", String::as_str);
     let more = meta.get(&i.id).and_then(|m| m.more.as_deref());
     let content = contents.get(&i.id);
+    let people = who.get(&i.id).map(|w| fold(&w.join(" "))).unwrap_or_default();
     // Names of cameras are plain letters, only their case matters.
     let gear = more.map(|m| format!("{} {}", m.camera, m.lens).to_lowercase()).unwrap_or_default();
     words.iter().all(|a| {
         let w = &a.word;
-        i.fold.contains(w) || text.contains(w) || place.contains(w) || gear.contains(w) || content.is_some_and(|c| c.hit(a))
+        i.fold.contains(w) || text.contains(w) || place.contains(w) || gear.contains(w) || people.contains(w) || content.is_some_and(|c| c.hit(a))
     })
 }
 
@@ -197,7 +199,7 @@ impl App {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let modal = egui::Modal::new(egui::Id::unique("words")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("words")).frame(kit::dialog(ctx, 22.0)).show(ctx, |ui| {
             ui.set_width(440.0);
             let title = match &f.items[..] {
                 [one] => one.name.clone(),
@@ -337,15 +339,17 @@ mod tests {
         let texts = HashMap::from([(i.id, searchable(&s).unwrap())]);
         let more = crate::raw::More { camera: "ILCE-7RM3".into(), lens: "FE 85mm F1.8".into(), place: None };
         let meta = HashMap::from([(i.id, Meta { more: Some(Arc::new(more)), ..Meta::default() })]);
+        let who = HashMap::from([(i.id, vec!["Eva Malá".to_owned(), "Žofia".to_owned()])]);
         let i = Arc::new(i);
         let items = [i.clone()];
         let find = |t: &str| {
             let words = crate::content::asked(t, false);
-            hit(&words, &i, &texts, &meta, &HashMap::new(), &places(&words, &items, Path::new("/x")))
+            hit(&words, &i, &texts, &meta, &HashMap::new(), &places(&words, &items, Path::new("/x")), &who)
         };
         assert!(find("tatry 85mm") && find("dsc1") && find("ráno ilce") && find(""));
         assert!(find("rim 2023 dsc1") && !find("rim 2024") && !find("x "), "names of subfolders, not of what is above");
         assert!(!find("tatry 35mm"));
+        assert!(find("zofia tatry") && find("mala") && !find("eva 2024"), "people by their names");
         assert!(searchable(&Settings::default()).is_none());
     }
 }

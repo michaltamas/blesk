@@ -13,10 +13,11 @@ A fast photo browser for macOS, RAW files included. *Blesk* is Slovak for "light
 - **Import from a card.** Copies photos and videos into folders by date, at the same time to a second disk as a backup. Every copy is read back and compared with the original. Nothing is overwritten and the card is never changed.
 - **Finding photos.** The search looks through names, keywords, descriptions, cameras, lenses and names of subfolders, in one folder or in everything below it. `W` writes keywords and a description to one or more photos, other programs read them too.
 - **Search by content.** Finds a waterfall, a dog or a sign with a text even without keywords. Every photo is looked at once, in the background. Off by default.
-- **People.** Puts photos of the same person together, a click shows them all and you can give them names. Needs macOS 27, off by default, and everything found can be deleted with one click.
+- **People.** Puts photos of the same person together, a click shows them all and you can give them names. Known names are offered while you write, `⌘` click takes more faces of the same person at once, strangers can be hidden, and the search finds people by their names. Needs macOS 27, off by default, and everything found can be deleted with one click.
 - **Best photos.** Offers the nicest shots of a folder, only a few from every place. Needs macOS 15. It is a help, not a judge: it is unfair to night photos.
 - **Smudge or haze.** Finds photos taken through a dirty lens, a window or fog. Needs macOS 27.
 - **Suggested keywords.** `W` can suggest keywords by the photo, on macOS 27 with Apple Intelligence a description too (in English or German).
+- **Finding your place.** A folder opens where you left it and `⌘↑` selects the folder you came from. Your own folders can be added to Favorites with the right button. Edited photos have their own filter, and when photos are sorted by time, the day is shown while you scroll.
 - **Map.** Pins where the photos were taken; the list shows only those from the visible part.
 - **Videos.** MP4, MOV and M4V stand among the photos and play in place.
 - **Similar shots and comparison.** Bursts and repeated shots are joined together, `C` shows up to four of them side by side with a common zoom. Off by default, so it costs nothing until you turn it on. Shots where somebody has closed eyes can be marked as well. When there are people in them, the comparison also counts how their faces came out.

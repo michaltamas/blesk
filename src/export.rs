@@ -255,7 +255,7 @@ impl App {
         let Some(ask) = self.export_ask.take() else { return };
         let (mut go, mut stop) = (false, false);
         let r = &mut self.set.export;
-        let modal = egui::Modal::new(egui::Id::unique("export")).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("export")).frame(kit::dialog(ctx, 22.0)).show(ctx, |ui| {
             ui.set_width(480.0);
             let title = match &ask.items[..] {
                 [one] => trf("Export {}", &[&one.name]),

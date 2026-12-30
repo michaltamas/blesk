@@ -93,6 +93,11 @@ pub fn text_in(p: &Painter, rect: Rect, align: Align2, s: &str, size: f32, color
     w
 }
 
+/// Frame of a window over the photos, with room around what is in it.
+pub fn dialog(ctx: &egui::Context, margin: f32) -> egui::Frame {
+    egui::Frame::popup(&ctx.global_style()).inner_margin(margin).corner_radius(10)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
     Back,
