@@ -1,8 +1,7 @@
 //! Parts of the window that macOS draws itself: playing a video and the map. They lie above the picture drawn by
 //! the app and their libraries are loaded only when they are needed for the first time.
 
-use crate::mac::Pixels;
-use eframe::egui::{Color32, Rect};
+use eframe::egui::Rect;
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject};
@@ -29,10 +28,6 @@ plain!(Point { x: f64, y: f64 }, "CGPoint");
 plain!(Size { w: f64, h: f64 }, "CGSize");
 plain!(Frame { at: Point, size: Size }, "CGRect");
 plain!(Time { value: i64, scale: i32, flags: u32, epoch: i64 }, "?");
-// SAFETY: a pointer to the structure above.
-unsafe impl objc2::RefEncode for Time {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Time::ENCODING);
-}
 plain!(Coordinate { lat: f64, lon: f64 }, "CLLocationCoordinate2D");
 plain!(Span { lat: f64, lon: f64 }, "?");
 plain!(Region { center: Coordinate, span: Span }, "?");
@@ -144,77 +139,6 @@ impl Drop for Pane {
 fn video_library() -> bool {
     static AV: OnceLock<bool> = OnceLock::new();
     library(&AV, c"/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
-}
-
-/// What is known about a video without playing it.
-#[derive(Debug, Default)]
-pub struct Film {
-    pub size: [u32; 2],
-    pub seconds: f64,
-    /// Unix seconds.
-    pub taken: Option<i64>,
-}
-
-fn asset(path: &Path) -> Option<Kept> {
-    if !video_library() {
-        return None;
-    }
-    let kind = AnyClass::get(c"AVURLAsset")?;
-    // SAFETY: the path is copied; the asset is retained.
-    unsafe {
-        let a: Obj = msg_send![kind, assetWithURL: address(path)?];
-        let a: Obj = if a.is_null() { a } else { msg_send![a, retain] };
-        Kept::new(a)
-    }
-}
-
-/// A picture from the start of a video. `longest` limits its longer side.
-pub fn poster(path: &Path, longest: u32) -> Option<crate::mac::Picture<'static>> {
-    autoreleasepool(|_| unsafe {
-        let a = asset(path)?;
-        let made: Obj = msg_send![AnyClass::get(c"AVAssetImageGenerator")?, alloc];
-        let g = Kept::new(msg_send![made, initWithAsset: a.0])?;
-        let () = msg_send![g.0, setAppliesPreferredTrackTransform: true];
-        let side = longest as f64;
-        let () = msg_send![g.0, setMaximumSize: Size { w: side, h: side }];
-        let long: Time = msg_send![a.0, duration];
-        // The beginning is often black, a tenth of the way in there is usually something to see.
-        let secs = if long.scale > 0 { long.value as f64 / long.scale as f64 } else { 0.0 };
-        let at = Time { value: (secs * 100.0).clamp(0.0, 5000.0) as i64, scale: 1000, flags: 1, epoch: 0 };
-        let none = std::ptr::null_mut::<c_void>();
-        let img: *mut CgImage = msg_send![g.0, copyCGImageAtTime: at, actualTime: none.cast::<Time>(), error: none.cast::<Obj>()];
-        crate::mac::Picture::owned(img.cast_const().cast())
-    })
-}
-
-#[repr(C)]
-struct CgImage {
-    _p: [u8; 0],
-}
-// SAFETY: an opaque type of CoreGraphics.
-unsafe impl objc2::RefEncode for CgImage {
-    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGImage", &[]));
-}
-
-pub fn film(path: &Path) -> Option<Film> {
-    autoreleasepool(|_| unsafe {
-        let a = asset(path)?;
-        let long: Time = msg_send![a.0, duration];
-        let mut out = Film { seconds: if long.scale > 0 { long.value as f64 / long.scale as f64 } else { 0.0 }, ..Film::default() };
-        let when: Obj = msg_send![a.0, creationDate];
-        if !when.is_null() {
-            let d: Obj = msg_send![when, dateValue];
-            if !d.is_null() {
-                let s: f64 = msg_send![d, timeIntervalSince1970];
-                // Cameras without a clock write the beginning of 1904.
-                out.taken = Some(s as i64).filter(|s| *s > 300_000_000);
-            }
-        }
-        // One frame says the size with the rotation already applied.
-        let p = poster(path, 40_000)?;
-        out.size = p.size().map(|n| n as u32);
-        Some(out)
-    })
 }
 
 /// A playing video with the controls of macOS.
@@ -346,29 +270,5 @@ impl Map {
             let one: Obj = if n == 0 { return None } else { msg_send![all, objectAtIndex: 0usize] };
             self.pins.iter().position(|p| p.0 == one)
         })
-    }
-}
-
-/// Used when there is no picture in a video at all, for example only sound.
-pub fn blank() -> Pixels {
-    Pixels { size: [16, 9], px: vec![Color32::from_gray(24); 144] }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// On a real video: `VIDEO=<file> cargo test --release video_facts -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn video_facts() {
-        let p = std::path::PathBuf::from(std::env::var_os("VIDEO").unwrap());
-        let t = std::time::Instant::now();
-        let f = film(&p).unwrap();
-        println!("{f:?} {:.0?}", t.elapsed());
-        let t = std::time::Instant::now();
-        println!("{:?} {:.0?}", poster(&p, 400).unwrap().size(), t.elapsed());
-        assert!(f.size[0] > 0 && f.seconds > 0.0);
-        assert!(film(Path::new("/nowhere.mp4")).is_none());
     }
 }

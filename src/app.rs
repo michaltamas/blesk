@@ -945,7 +945,7 @@ impl App {
         if !self.printed && !self.scanning && self.printer.is_none() {
             self.printed = true;
             self.regroup = true;
-            let missing: Vec<_> = self.items.iter().filter(|i| !self.prints.contains_key(&i.id)).cloned().collect();
+            let missing: Vec<_> = self.items.iter().filter(|i| i.kind != Kind::Video && !self.prints.contains_key(&i.id)).cloned().collect();
             if !missing.is_empty() {
                 self.printer = Some(index(missing, ctx.clone(), read_print));
             }

@@ -14,6 +14,7 @@ mod lang;
 mod loader;
 mod mac;
 mod mask;
+mod movie;
 mod model;
 mod rating;
 mod retouch;

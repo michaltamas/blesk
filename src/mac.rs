@@ -389,13 +389,6 @@ pub struct Picture<'a> {
     _life: std::marker::PhantomData<&'a [u8]>,
 }
 
-impl Picture<'static> {
-    /// Takes over an image from another part of the system.
-    pub fn owned(img: *const c_void) -> Option<Self> {
-        Some(Picture { img: Owned::new(img)?, _life: std::marker::PhantomData })
-    }
-}
-
 impl Picture<'_> {
     pub fn size(&self) -> [usize; 2] {
         unsafe { [CGImageGetWidth(self.img.0), CGImageGetHeight(self.img.0)] }

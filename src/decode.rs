@@ -2,7 +2,6 @@
 
 use crate::disk::{self, Reader};
 use crate::mac::{self, Info, Pixels, Raw, Source};
-use crate::native;
 use crate::raw::{self, Embedded, Jpeg};
 use crate::scan::Item;
 use crate::settings;
@@ -236,25 +235,34 @@ pub fn system(i: &Item, max_px: u32, cache: Option<&Path>, go: &dyn Fn() -> bool
     Some(Decoded { px, full, soft: false, meta: None, turn, own: false })
 }
 
-/// A video stands in the list as a picture from its beginning.
+/// A video is shown by a picture that already exists; without one it is only a dark area with the play mark.
 fn film(i: &Item, max_px: u32, cache: Option<&Path>) -> Option<Decoded> {
-    let Some(pic) = native::poster(&i.path, max_px) else {
-        // Only a sound, or a format macOS does not know: still something to click on.
-        let px = i.path.exists().then(native::blank)?;
-        return Some(Decoded { full: px.size.map(|n| n as u32), px, soft: false, meta: None, turn: 1, own: false });
+    let (m, cover) = crate::movie::with_cover(&i.path);
+    let made = cache.and_then(|c| {
+        // Saved by an older version, which still made them.
+        [LARGE_PX, THUMB_PX].iter().find_map(|n| Source::from_path(&thumb_file(c, i, *n))?.thumbnail(max_px)?.pixels(None))
+    });
+    let px = made.or_else(|| Source::from_bytes(&cover?, None)?.thumbnail(max_px)?.pixels(None));
+    let px = match px {
+        Some(px) => px,
+        None => i.path.exists().then(|| blank(m.size))?,
     };
-    if let Some(c) = cache.filter(|_| max_px <= LARGE_PX) {
-        keep(&thumb_file(c, i, max_px), |f| pic.save_jpeg(f, CACHE_QUALITY, 1));
-    }
-    let px = pic.pixels(None)?;
-    let full = if max_px <= LARGE_PX { px.size.map(|n| n as u32) } else { native::film(&i.path).map_or(px.size.map(|n| n as u32), |f| f.size) };
+    let full = if m.size[0] > 0 { m.size } else { px.size.map(|n| n as u32) };
     Some(Decoded { px, full, soft: false, meta: None, turn: 1, own: false })
 }
 
+/// A dark area with the sides of the video.
+fn blank([w, h]: [u32; 2]) -> Pixels {
+    let (w, h) = if w > 0 && h > 0 { (w as usize, h as usize) } else { (16, 9) };
+    let long = w.max(h);
+    let size = [(w * 160 / long).max(1), (h * 160 / long).max(1)];
+    Pixels { size, px: vec![eframe::egui::Color32::from_gray(38); size[0] * size[1]] }
+}
+
 fn film_info(i: &Item) -> Option<Info> {
-    let f = native::film(&i.path)?;
+    let f = crate::movie::of(&i.path)?;
     let taken = f.taken.and_then(crate::kit::local_time).map(|[y, m, d, h, min]| format!("{y:04}:{m:02}:{d:02} {h:02}:{min:02}:00"));
-    Some(Info { size: f.size, orientation: 1, taken, seconds: Some(f.seconds), ..Info::default() })
+    Some(Info { size: f.size, orientation: 1, taken, seconds: Some(f.seconds).filter(|s| *s > 0.0), ..Info::default() })
 }
 
 /// Whether RAWs are developed with the learned models of macOS where there is time for it.
