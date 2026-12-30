@@ -68,7 +68,7 @@ pub fn run(folder: &Path, nas: bool, skip: usize, count: usize) {
         let bad = timed(&what, || all(&some, threads, thumb));
         let again = timed("  second time", || all(&some, threads, thumb));
         println!("  failed: {bad} and {again}");
-        timed("full screen, immediate", || decode::quick(one, 3456, Some(&cache), &go).is_some());
+        timed("full screen, immediate", || decode::quick(one, 3456, Some(decode::Cache { dir: &cache, whole: true }), &go).is_some());
         for px in [3456, 3456, 20_000] {
             let what = format!("full screen, sharp ({px})");
             let d = timed(&what, || decode::system(one, px, None, &go));

@@ -396,7 +396,7 @@ fn work(s: &Shared, tx: &Sender<Done>, ctx: &egui::Context, quick_only: bool) {
                     info = decode::info(&item, &live);
                     None
                 }
-                Stage::Quick => decode::quick(&item, target, cache.as_deref(), &live).map(dress),
+                Stage::Quick => decode::quick(&item, target, cache.as_deref().map(|dir| decode::Cache { dir, whole: true }), &live).map(dress),
                 Stage::Fine => decode::system(&item, target, None, &live).map(dress),
                 Stage::Full => decode::system(&item, 40_000, None, &live)
                     .or_else(|| decode::quick(&item, 40_000, None, &live))

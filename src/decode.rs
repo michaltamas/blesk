@@ -6,7 +6,7 @@ use crate::native;
 use crate::raw::{self, Embedded, Jpeg};
 use crate::scan::Item;
 use crate::settings;
-use crate::thumbs::{CACHE_QUALITY, LARGE_PX};
+use crate::thumbs::{CACHE_QUALITY, LARGE_PX, THUMB_PX};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -69,6 +69,24 @@ pub struct Decoded {
 
 /// A camera-embedded preview up to this size is stored as is.
 const KEEP_BYTES: usize = 3 << 20;
+/// One as small as a thumbnail is stored whenever it is read.
+const LIGHT_BYTES: usize = 100 << 10;
+
+/// Where previews are saved.
+#[derive(Clone, Copy)]
+pub struct Cache<'a> {
+    pub dir: &'a Path,
+    /// Also the large ones for full screen. Without them only a thumbnail is saved.
+    pub whole: bool,
+}
+
+/// Saves a picture and once in a while makes sure that there are not too many.
+fn keep(file: &Path, write: impl FnOnce(&Path) -> bool) {
+    disk::write_safely(file, write);
+    if let (Ok(m), Some(dir)) = (file.metadata(), file.parent()) {
+        crate::thumbs::added(dir, m.len());
+    }
+}
 
 fn has_header(i: &Item) -> bool {
     i.kind == Kind::Raw || matches!(i.ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "mpo")
@@ -92,25 +110,26 @@ pub fn cheap(i: &Item) -> bool {
 }
 
 /// At least a tiny preview for the price of a single short network read.
-pub fn small(i: &Item, max_px: u32, cache: Option<&Path>, go: &dyn Fn() -> bool) -> Option<Decoded> {
-    if let Some(d) = saved(i, max_px, cache) {
+pub fn small(i: &Item, max_px: u32, cache: Option<Cache>, go: &dyn Fn() -> bool) -> Option<Decoded> {
+    let dir = cache.map(|c| c.dir);
+    if let Some(d) = saved(i, max_px, dir) {
         return Some(d);
     }
     if cheap(i) || !has_header(i) {
         return quick(i, max_px, cache, go);
     }
-    if let Some(b) = cache.and_then(|c| std::fs::read(tiny_file(c, i)).ok()) {
+    if let Some(b) = dir.and_then(|c| std::fs::read(tiny_file(c, i)).ok()) {
         let (e, j) = stored_header(&b)?;
         return tiny(&e, j, &b[HEADER..]);
     }
     let r = Reader::open(&i.path, disk::HEAD_META)?;
     let e = raw::embedded(&r);
     if e.best(320).is_some() {
-        return built_in(i, max_px, cache);
+        return built_in(i, i, max_px, cache);
     }
     let made = e.jpegs.iter().max_by_key(|j| j.w).and_then(|j| {
         let data = r.take(j.off, j.len)?;
-        if let Some(c) = cache {
+        if let Some(c) = dir {
             store(&tiny_file(c, i), &e, *j, &data);
         }
         tiny(&e, *j, &data)
@@ -136,22 +155,21 @@ fn tiny(e: &Embedded, j: Jpeg, data: &[u8]) -> Option<Decoded> {
 }
 
 /// Quick display: the embedded preview, otherwise the system's downscale.
-/// `cache` is the folder with saved previews.
-pub fn quick(i: &Item, max_px: u32, cache: Option<&Path>, go: &dyn Fn() -> bool) -> Option<Decoded> {
+pub fn quick(i: &Item, max_px: u32, cache: Option<Cache>, go: &dyn Fn() -> bool) -> Option<Decoded> {
     // Lightroom embeds a preview into an edited DNG that already has the edits; they would be applied twice.
     let own = i.ext == "dng" && settings::of(i).look != Default::default();
     if has_header(i) && !own {
-        if let Some(d) = saved(i, max_px, cache) {
+        if let Some(d) = saved(i, max_px, cache.map(|c| c.dir)) {
             return Some(d);
         }
-        if let Some(d) = i.twin.as_ref().and_then(|t| built_in(t, max_px, cache)) {
+        if let Some(d) = i.twin.as_ref().and_then(|t| built_in(t, i, max_px, cache)) {
             return Some(for_twin(d, max_px));
         }
-        if let Some(d) = built_in(i, max_px, cache) {
+        if let Some(d) = built_in(i, i, max_px, cache) {
             return Some(d);
         }
     }
-    system(i, max_px, cache, go)
+    system(i, max_px, cache.map(|c| c.dir), go)
 }
 
 /// Does the developed RAW have the sides the file says? If not, it is cropped or rotated differently.
@@ -187,7 +205,7 @@ pub fn system(i: &Item, max_px: u32, cache: Option<&Path>, go: &dyn Fn() -> bool
             let src = open()?;
             let pic = src.thumbnail(max_px)?;
             if let Some(c) = grid.filter(|_| !pic.has_alpha()) {
-                disk::write_safely(&thumb_file(c, i, max_px), |f| pic.save_jpeg(f, CACHE_QUALITY, 1));
+                keep(&thumb_file(c, i, max_px), |f| pic.save_jpeg(f, CACHE_QUALITY, 1));
             }
             (pic.pixels(None)?, src.info())
         }
@@ -216,7 +234,7 @@ fn film(i: &Item, max_px: u32, cache: Option<&Path>) -> Option<Decoded> {
         return Some(Decoded { full: px.size.map(|n| n as u32), px, soft: false, meta: None, turn: 1, own: false });
     };
     if let Some(c) = cache.filter(|_| max_px <= LARGE_PX) {
-        disk::write_safely(&thumb_file(c, i, max_px), |f| pic.save_jpeg(f, CACHE_QUALITY, 1));
+        keep(&thumb_file(c, i, max_px), |f| pic.save_jpeg(f, CACHE_QUALITY, 1));
     }
     let px = pic.pixels(None)?;
     let full = if max_px <= LARGE_PX { px.size.map(|n| n as u32) } else { native::film(&i.path).map_or(px.size.map(|n| n as u32), |f| f.size) };
@@ -275,23 +293,27 @@ pub fn carry(old: u64, new: u64) {
     }
 }
 
-/// The preview the camera stored in the file.
-fn built_in(i: &Item, max_px: u32, cache: Option<&Path>) -> Option<Decoded> {
+/// The preview the camera stored in the file `i`; a thumbnail made from it is saved for the photo `shown`.
+fn built_in(i: &Item, shown: &Item, max_px: u32, cache: Option<Cache>) -> Option<Decoded> {
     let r = Reader::open(&i.path, if i.ext == "raf" { disk::HEAD_RAF } else { disk::HEAD })?;
     let e = raw::embedded(&r);
     let j = e.best(max_px)?;
     let data = r.take(j.off, j.len)?;
     if let Some(c) = cache {
-        if i.remote && j.len <= KEEP_BYTES {
+        if i.remote && j.len <= if c.whole { KEEP_BYTES } else { LIGHT_BYTES } {
             // The largest preview also serves for full screen.
             let largest = e.best(u32::MAX) == Some(j);
-            store(&stored_file(c, i, largest), &e, j, &data);
-        } else if j.len > KEEP_BYTES && max_px <= LARGE_PX {
+            store(&stored_file(c.dir, i, largest), &e, j, &data);
+        } else if max_px <= LARGE_PX && (i.remote || j.len > KEEP_BYTES) {
             let src = Source::from_bytes(&data, None)?;
             let pic = src.thumbnail(max_px)?;
             let own = src.info().orientation;
             let turn = if own > 1 { 1 } else { e.orientation };
-            disk::write_safely(&thumb_file(c, i, max_px), |f| pic.save_jpeg(f, CACHE_QUALITY, turn));
+            if c.whole || max_px <= THUMB_PX {
+                keep(&thumb_file(c.dir, shown, max_px), |f| pic.save_jpeg(f, CACHE_QUALITY, turn));
+            } else if let Some(p) = src.thumbnail(THUMB_PX) {
+                keep(&thumb_file(c.dir, shown, THUMB_PX), |f| p.save_jpeg(f, CACHE_QUALITY, turn));
+            }
             return finish(&e, j, max_px, pic.pixels(None)?.oriented(turn), if own > 1 { own } else { e.orientation });
         }
     }
@@ -325,7 +347,7 @@ fn finish(e: &Embedded, j: Jpeg, max_px: u32, px: Pixels, turn: u16) -> Option<D
 
 /// The picture the camera itself made of the shot.
 pub fn own_preview(i: &Item, max_px: u32) -> Option<Pixels> {
-    let d = built_in(i, max_px, None)?;
+    let d = built_in(i, i, max_px, None)?;
     (d.px.size[0].max(d.px.size[1]) >= 500).then_some(d.px)
 }
 
@@ -347,7 +369,7 @@ fn store(file: &Path, e: &Embedded, j: Jpeg, data: &[u8]) {
     d.extend(e.taken.as_deref().unwrap_or_default().bytes().take(HEADER - d.len()));
     d.resize(HEADER, 0);
     d.extend(data);
-    disk::write_safely(file, |f| std::fs::write(f, &d).is_ok());
+    keep(file, |f| std::fs::write(f, &d).is_ok());
 }
 
 fn stored(dir: &Path, i: &Item, max_px: u32) -> Option<Decoded> {
@@ -513,13 +535,40 @@ mod tests {
                 std::fs::write(&p, d).unwrap();
                 for remote in [false, true] {
                     let i = crate::scan::make_item(p.clone(), n as u64, 0, 0, 0, remote).unwrap();
-                    assert!(quick(&i, 400, Some(&dir), &|| true).is_none());
+                    assert!(quick(&i, 400, Some(Cache { dir: &dir, whole: true }), &|| true).is_none());
                     assert!(system(&i, 20_000, None, &|| true).is_none());
                     let _ = (info(&i, &|| true), meta(&i));
                 }
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Going through a whole network folder must not fill the disk with large previews.
+    #[test]
+    fn passing_by_saves_only_thumbnails() {
+        let dir = std::env::temp_dir().join(format!("blesk-light-{}", std::process::id()));
+        let photo = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/Landscape 02.raf");
+        let raw = Arc::new(crate::scan::make_item(photo.clone(), 1, 2, 3, 4, true).unwrap());
+        let mut jpg = crate::scan::make_item("/x/a.jpg".into(), 5, 6, 7, 8, true).unwrap();
+        jpg.twin = Some(raw.clone());
+        let saved = |i: &Item, max_px: u32, whole: bool| {
+            std::fs::create_dir_all(&dir).unwrap();
+            let d = quick(i, max_px, Some(Cache { dir: &dir, whole }), &|| true).unwrap();
+            assert_eq!(d.px.size[0].max(d.px.size[1]), max_px as usize);
+            let all: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+            let bytes: u64 = all.iter().map(|f| f.metadata().unwrap().len()).sum();
+            std::fs::remove_dir_all(&dir).unwrap();
+            (all, bytes)
+        };
+        for i in [&*raw, &jpg] {
+            for px in [THUMB_PX, LARGE_PX] {
+                let (all, bytes) = saved(i, px, false);
+                assert_eq!(all, [thumb_file(&dir, i, THUMB_PX)]);
+                assert!(bytes < 100_000, "{bytes}");
+            }
+            assert_eq!(saved(i, THUMB_PX, true).0, [stored_file(&dir, &raw, true)]);
+        }
     }
 
     #[test]

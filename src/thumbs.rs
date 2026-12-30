@@ -11,6 +11,7 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,16 @@ pub const CACHE_QUALITY: f64 = 0.7;
 const GPU_BYTES: usize = 700 << 20;
 const MINI_LIMIT: usize = 6000;
 const DISK_BYTES: u64 = 4 << 30;
+/// After this much is saved it is time to look whether there is not too much.
+const CHECK_BYTES: u64 = 512 << 20;
+/// In a folder up to this size large previews of all network photos are saved, they fit within the limit.
+const ROOMY: usize = 1500;
+static WHOLE: AtomicBool = AtomicBool::new(true);
+
+/// How many photos the open folder has.
+pub fn expect(photos: usize) {
+    WHOLE.store(photos <= ROOMY, Relaxed);
+}
 /// How many network photos are prepared ahead at once.
 const REMOTE_IDLE: usize = 3;
 
@@ -116,7 +127,7 @@ impl Thumbs {
             std::thread::spawn(move || work(&s, &tx, &ctx));
         }
         if let Some(dir) = shared.cache.clone() {
-            std::thread::spawn(move || prune(&dir));
+            std::thread::spawn(move || prune(&dir, DISK_BYTES));
         }
         Self {
             shared,
@@ -408,22 +419,35 @@ fn plain(
         let full = p.size.map(|n| n as u32);
         return Some(Decoded { px: p, full, soft: false, meta: None, turn: 0, own: item.kind == decode::Kind::Raw && item.ext != "dng" });
     }
+    let keep = cache.map(|dir| decode::Cache { dir, whole: urgent || WHOLE.load(Relaxed) });
     decode::saved(item, px, cache).or_else(|| {
         disk::in_turn(item.remote, urgent, || {
             if !go() {
                 return None;
             }
             if item.remote && tier == Tier::Mini {
-                decode::small(item, px, cache, go)
+                decode::small(item, px, keep, go)
             } else {
-                decode::quick(item, px, cache, go)
+                decode::quick(item, px, keep, go)
             }
         })
     })
 }
 
+/// Something was saved; the limit is watched all the time, not only at start.
+pub fn added(dir: &std::path::Path, bytes: u64) {
+    static NEW: AtomicU64 = AtomicU64::new(0);
+    if NEW.fetch_add(bytes, Relaxed) + bytes > CHECK_BYTES && NEW.swap(0, Relaxed) > CHECK_BYTES {
+        let dir = dir.to_owned();
+        std::thread::spawn(move || {
+            crate::mac::give_way();
+            prune(&dir, DISK_BYTES);
+        });
+    }
+}
+
 /// Deletes the oldest saved thumbnails when there are too many.
-fn prune(dir: &std::path::Path) {
+fn prune(dir: &std::path::Path, limit: u64) {
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -435,16 +459,41 @@ fn prune(dir: &std::path::Path) {
         })
         .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
-    if total <= DISK_BYTES {
+    if total <= limit {
         return;
     }
     files.sort();
     for (_, len, path) in files {
-        if total <= DISK_BYTES * 3 / 4 {
+        if total <= limit * 3 / 4 {
             return;
         }
         if std::fs::remove_file(path).is_ok() {
             total -= len;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oldest_previews_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("blesk-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = std::time::SystemTime::UNIX_EPOCH;
+        for n in 0..10u64 {
+            let f = std::fs::File::create(dir.join(format!("{n}-v.preview"))).unwrap();
+            f.set_len(100).unwrap();
+            f.set_modified(start + Duration::from_secs(n)).unwrap();
+        }
+        std::fs::write(dir.join("details.txt"), [0; 5000]).unwrap();
+        prune(&dir, 1000);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 11, "it is within the limit");
+        prune(&dir, 800);
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, ["4-v.preview", "5-v.preview", "6-v.preview", "7-v.preview", "8-v.preview", "9-v.preview", "details.txt"]);
     }
 }
