@@ -362,6 +362,9 @@ pub struct App {
     pub folder: PathBuf,
     ticket: u64,
     pub deep: bool,
+    /// Photos of nested folders came and the list does not show them yet; when it was made last and how long it took.
+    grown: bool,
+    listed: (std::time::Instant, std::time::Duration),
     pub scanning: bool,
     pub unreadable: bool,
     pub folders: Vec<Folder>,
@@ -536,6 +539,8 @@ impl App {
             folder: PathBuf::new(),
             ticket: 0,
             deep: false,
+            grown: false,
+            listed: (std::time::Instant::now(), std::time::Duration::ZERO),
             scanning: false,
             unreadable: false,
             folders: Vec::new(),
@@ -720,7 +725,7 @@ impl App {
     }
 
     pub fn rescan(&mut self) {
-        self.scanning = true;
+        (self.scanning, self.grown) = (true, false);
         self.ticket = self.scanner.open(&self.folder, self.deep);
     }
 
@@ -748,6 +753,22 @@ impl App {
         }
     }
 
+    /// Shows what has come from nested folders so far.
+    fn show_grown(&mut self) {
+        self.grown = false;
+        let start = std::time::Instant::now();
+        self.refresh();
+        self.show_wanted(false);
+        let found = self.find.clone();
+        if self.jump_to(found.as_deref()) {
+            self.find = None;
+        }
+        if self.selected.is_some() || self.viewer.is_some() || self.return_to() {
+            self.back_to = None;
+        }
+        self.listed = (std::time::Instant::now(), start.elapsed());
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.scanner.inbox.try_recv() {
             match m {
@@ -764,7 +785,13 @@ impl App {
                     if ticket != self.ticket {
                         continue;
                     }
-                    self.scanning = !done;
+                    if append && !done {
+                        // Nested folders come faster than a long list can be made again and again.
+                        self.items.extend(listing.items);
+                        self.grown = true;
+                        continue;
+                    }
+                    (self.scanning, self.grown) = (!done, false);
                     (self.indexed, self.indexed_more, self.printed) = (false, false, false);
                     self.look_again();
                     if ok && done {
@@ -841,6 +868,14 @@ impl App {
                 }
             }
         }
+        if self.grown {
+            // Most of the time stays for the window, however many photos there are.
+            let pause = (self.listed.1 * 10).max(std::time::Duration::from_millis(400));
+            match pause.checked_sub(self.listed.0.elapsed()) {
+                Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+                _ => self.show_grown(),
+            }
+        }
         if let Some(m) = self.stored_meta.as_ref().and_then(|r| r.try_recv().ok()) {
             self.meta.extend(m);
             self.stored_meta = None;
@@ -904,7 +939,7 @@ impl App {
 
     /// Groups of similar shots; nothing is read or computed until the person asks for them.
     fn find_similar(&mut self, ctx: &egui::Context) {
-        if !self.set.similar {
+        if !self.groups_wanted() {
             return;
         }
         if !self.printed && !self.scanning && self.printer.is_none() {
@@ -1003,8 +1038,13 @@ impl App {
         }
     }
 
+    /// A search below the folder goes through too many photos to look at each one of them.
+    fn groups_wanted(&self) -> bool {
+        self.set.similar && (!self.deep_search || self.filter == Filter::Similar)
+    }
+
     pub fn comparing_shots(&self) -> bool {
-        self.set.similar && (self.printer.is_some() || self.grouping || (self.regroup && !self.scanning))
+        self.groups_wanted() && (self.printer.is_some() || self.grouping || (self.regroup && !self.scanning))
     }
 
     pub fn show_similar(&mut self, on: bool) {
@@ -1574,6 +1614,85 @@ mod tests {
         assert_eq!((shown(&app), app.fullscreen), (None, Some(false)));
         app.open_path(samples.join("Mountains"));
         assert!(app.folder.ends_with("Mountains") && app.viewer.is_none());
+    }
+
+    /// Tens of thousands of photos from thousands of nested folders must not hold the window.
+    #[test]
+    fn many_nested_folders_do_not_block() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Settings::default(), std::env::temp_dir().join("blesk-none"), None);
+        app.keep_settings = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.scanner.inbox = rx;
+        app.search = "17".into();
+        let (batches, each) = (1500, 60);
+        for b in 0..batches {
+            let item = |n: usize| {
+                let ext = if n % 2 == 0 { "arw" } else { "jpg" };
+                Arc::new(crate::scan::make_item(format!("/none/{b}/DSC{:05}.{ext}", n / 2).into(), 1, 1, 1, 1, false).unwrap())
+            };
+            let listing = crate::scan::Listing { items: (0..each).map(item).collect(), ..Default::default() };
+            tx.send(Msg::Folder { ticket: app.ticket, listing, ok: true, done: b + 1 == batches, append: true }).unwrap();
+        }
+        let start = std::time::Instant::now();
+        app.poll(&ctx);
+        let all = start.elapsed();
+        assert_eq!(app.items.len(), batches * each);
+        let start = std::time::Instant::now();
+        app.refresh();
+        println!("all batches {all:?}, one refresh {:?}", start.elapsed());
+        assert!(all < std::time::Duration::from_secs(1), "{all:?}");
+        assert!(!app.scanning && !app.view.is_empty());
+    }
+
+    /// Measures a search below a folder with 90 thousand real files.
+    #[test]
+    #[ignore = "makes many files and takes half a minute"]
+    fn search_below_a_large_folder() {
+        let dir = std::env::temp_dir().join(format!("blesk-large-{}", std::process::id()));
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/Landscape 01.jpg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = dir.join("one.jpg");
+        let small = decode::quick(&crate::scan::make_item(from.clone(), 1, 1, 1, 1, false).unwrap(), 600, None, &|| true).unwrap().px;
+        assert!(crate::mac::save_edited(&small, &from, &one));
+        for d in 0..1500 {
+            let d = dir.join(format!("{d}"));
+            std::fs::create_dir(&d).unwrap();
+            for n in 0..60 {
+                std::fs::hard_link(&one, d.join(format!("DSC{n:05}.jpg"))).unwrap();
+            }
+        }
+        let ctx = egui::Context::default();
+        let set = Settings { similar: true, eyes: true, thumb: THUMB_MIN, ..Settings::default() };
+        let mut app = App::new(&ctx, set, dir.clone(), None);
+        app.keep_settings = true;
+        app.search = "17".into();
+        (app.deep, app.deep_search) = (true, true);
+        app.rescan();
+        let usage = || unsafe {
+            let mut u: libc::rusage = std::mem::zeroed();
+            libc::getrusage(libc::RUSAGE_SELF, &mut u);
+            (u.ru_utime.tv_sec as f64 + u.ru_utime.tv_usec as f64 / 1e6 + u.ru_stime.tv_sec as f64 + u.ru_stime.tv_usec as f64 / 1e6, u.ru_maxrss >> 20)
+        };
+        let (start, mut worst, mut last) = (std::time::Instant::now(), 0.0f64, usage().0);
+        for second in 1..=16 {
+            while start.elapsed().as_secs() < second {
+                let t = std::time::Instant::now();
+                app.poll(&ctx);
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2560.0, 1440.0));
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| app.show_browser(ui)).textures_delta.clear();
+                worst = worst.max(t.elapsed().as_secs_f64());
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+            let (cpu, mb) = usage();
+            println!("{second} s: {} photos, {} shown, scanning {}, longest frame {:.0} ms, {:.1} cores, at most {mb} MB, thumbnails {:?}, reading {} {}", app.items.len(), app.view.len(), app.scanning, worst * 1000.0, cpu - last, app.thumbs.state(), app.indexer.is_some(), app.star_reader.is_some());
+            if second == 16 {
+                assert!(cpu - last < 1.0 && mb < 1500, "it must come to rest");
+            }
+            (worst, last) = (0.0, cpu);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(app.items.len(), 90_001);
     }
 
     #[test]

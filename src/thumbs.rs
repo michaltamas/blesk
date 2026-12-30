@@ -10,7 +10,7 @@ use crate::settings;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -30,6 +30,9 @@ const DISK_BYTES: u64 = 4 << 30;
 const CHECK_BYTES: u64 = 512 << 20;
 /// How many network photos are prepared ahead at once.
 const REMOTE_IDLE: usize = 3;
+/// Finished thumbnails that may wait for the window. When it does not take them, no more are made:
+/// otherwise they would fill the whole memory.
+const WAITING: usize = 48;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tier {
@@ -113,7 +116,7 @@ impl Thumbs {
             cache: disk::cache_dir(),
             idle_limit: (n / 2).max(1),
         });
-        let (tx, inbox) = channel();
+        let (tx, inbox) = sync_channel(WAITING);
         for _ in 0..n {
             let (s, tx, ctx) = (shared.clone(), tx.clone(), ctx.clone());
             std::thread::spawn(move || work(&s, &tx, &ctx));
@@ -301,6 +304,13 @@ impl Thumbs {
         self.shared.bell.notify_all();
     }
 
+    /// Ready tiny ones, those waiting to be made ahead, and wanted ones.
+    #[cfg(test)]
+    pub fn state(&self) -> [usize; 4] {
+        let q = self.shared.q.lock().unwrap();
+        [self.mini.len(), q.idle.len(), q.wanted.len(), self.failed.len()]
+    }
+
     /// The folder was reloaded: what failed before (disconnected NAS) is tried once more.
     pub fn forgive(&mut self) {
         self.failed.clear();
@@ -349,7 +359,7 @@ fn next(s: &Shared) -> Option<(Arc<Item>, Tier, bool)> {
     }
 }
 
-fn work(s: &Shared, tx: &Sender<Done>, ctx: &egui::Context) {
+fn work(s: &Shared, tx: &SyncSender<Done>, ctx: &egui::Context) {
     while let Some((item, tier, idle)) = next(s) {
         // A bad file must not bring down the thread.
         let key = (item.id, tier);
@@ -360,6 +370,8 @@ fn work(s: &Shared, tx: &Sender<Done>, ctx: &egui::Context) {
         let (image, meta) = match made {
             Some((p, meta)) => {
                 let mini = p.shrunk(MINI_PX);
+                // Only the tiny one is kept, the rest would wait in memory for nothing.
+                let p = if tier == Tier::Mini { Pixels { size: [0, 0], px: Vec::new() } } else { p };
                 (Some((p, mini)), meta)
             }
             None => (None, None),
@@ -524,6 +536,42 @@ fn prune(dir: &std::path::Path, limit: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window is busy and takes nothing: thumbnails must not pile up in memory.
+    #[test]
+    fn finished_ones_do_not_pile_up() {
+        let dir = std::env::temp_dir().join(format!("blesk-pile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let px = Pixels { size: [60, 40], px: vec![egui::Color32::GRAY; 2400] };
+        let items: Vec<_> = (0..300u64)
+            .map(|n| {
+                let path = dir.join(format!("{n}.jpg"));
+                assert!(crate::mac::save_edited(&px, &path, &path));
+                Arc::new(crate::scan::make_item(path, n + 1, 1, 1, 1, false).unwrap())
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let mut t = Thumbs::new(&ctx);
+        for _ in 0..20 {
+            t.prepare(items.clone());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let waiting = t.inbox.try_iter().count();
+        // Those that were blocked put theirs in while the others are being counted.
+        assert!((1..=WAITING + 2 * workers()).contains(&waiting), "{waiting}");
+        // Once the window has time again, everything gets done.
+        let start = Instant::now();
+        while t.mini.len() < items.len() && start.elapsed() < Duration::from_secs(10) {
+            t.prepare(items.clone());
+            for _ in 0..10 {
+                t.poll(&ctx);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(t.mini.len(), items.len());
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn oldest_previews_are_deleted() {
