@@ -1101,8 +1101,6 @@ impl App {
                 None => v.index = v.index.min(self.view.len() - 1),
             }
         }
-        // While subfolders are still being read, nobody knows how many there will be.
-        crate::thumbs::expect(if self.scanning && self.deep { usize::MAX } else { self.items.len() });
         self.thumbs.prepare(self.view.clone());
     }
 

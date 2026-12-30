@@ -11,7 +11,7 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,14 +28,6 @@ const MINI_LIMIT: usize = 6000;
 const DISK_BYTES: u64 = 4 << 30;
 /// After this much is saved it is time to look whether there is not too much.
 const CHECK_BYTES: u64 = 512 << 20;
-/// In a folder up to this size large previews of all network photos are saved, they fit within the limit.
-const ROOMY: usize = 1500;
-static WHOLE: AtomicBool = AtomicBool::new(true);
-
-/// How many photos the open folder has.
-pub fn expect(photos: usize) {
-    WHOLE.store(photos <= ROOMY, Relaxed);
-}
 /// How many network photos are prepared ahead at once.
 const REMOTE_IDLE: usize = 3;
 
@@ -419,7 +411,7 @@ fn plain(
         let full = p.size.map(|n| n as u32);
         return Some(Decoded { px: p, full, soft: false, meta: None, turn: 0, own: item.kind == decode::Kind::Raw && item.ext != "dng" });
     }
-    let keep = cache.map(|dir| decode::Cache { dir, whole: urgent || WHOLE.load(Relaxed) });
+    let keep = cache.map(|dir| decode::Cache { dir, keep: if urgent { decode::Keep::Shown } else { decode::Keep::Small } });
     decode::saved(item, px, cache).or_else(|| {
         disk::in_turn(item.remote, urgent, || {
             if !go() {

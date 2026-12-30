@@ -76,8 +76,18 @@ const LIGHT_BYTES: usize = 100 << 10;
 #[derive(Clone, Copy)]
 pub struct Cache<'a> {
     pub dir: &'a Path,
-    /// Also the large ones for full screen. Without them only a thumbnail is saved.
-    pub whole: bool,
+    pub keep: Keep,
+}
+
+/// How much is saved of a photo from the network.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Keep {
+    /// The large preview: the photo is open or next to the open one.
+    Whole,
+    /// A thumbnail as large as the list shows it.
+    Shown,
+    /// Only a small thumbnail, the photo is just being gone through.
+    Small,
 }
 
 /// Saves a picture and once in a while makes sure that there are not too many.
@@ -300,7 +310,7 @@ fn built_in(i: &Item, shown: &Item, max_px: u32, cache: Option<Cache>) -> Option
     let j = e.best(max_px)?;
     let data = r.take(j.off, j.len)?;
     if let Some(c) = cache {
-        if i.remote && j.len <= if c.whole { KEEP_BYTES } else { LIGHT_BYTES } {
+        if i.remote && j.len <= if c.keep == Keep::Whole { KEEP_BYTES } else { LIGHT_BYTES } {
             // The largest preview also serves for full screen.
             let largest = e.best(u32::MAX) == Some(j);
             store(&stored_file(c.dir, i, largest), &e, j, &data);
@@ -309,7 +319,7 @@ fn built_in(i: &Item, shown: &Item, max_px: u32, cache: Option<Cache>) -> Option
             let pic = src.thumbnail(max_px)?;
             let own = src.info().orientation;
             let turn = if own > 1 { 1 } else { e.orientation };
-            if c.whole || max_px <= THUMB_PX {
+            if c.keep != Keep::Small || max_px <= THUMB_PX {
                 keep(&thumb_file(c.dir, shown, max_px), |f| pic.save_jpeg(f, CACHE_QUALITY, turn));
             } else if let Some(p) = src.thumbnail(THUMB_PX) {
                 keep(&thumb_file(c.dir, shown, THUMB_PX), |f| p.save_jpeg(f, CACHE_QUALITY, turn));
@@ -535,7 +545,7 @@ mod tests {
                 std::fs::write(&p, d).unwrap();
                 for remote in [false, true] {
                     let i = crate::scan::make_item(p.clone(), n as u64, 0, 0, 0, remote).unwrap();
-                    assert!(quick(&i, 400, Some(Cache { dir: &dir, whole: true }), &|| true).is_none());
+                    assert!(quick(&i, 400, Some(Cache { dir: &dir, keep: Keep::Whole }), &|| true).is_none());
                     assert!(system(&i, 20_000, None, &|| true).is_none());
                     let _ = (info(&i, &|| true), meta(&i));
                 }
@@ -544,17 +554,17 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Going through a whole network folder must not fill the disk with large previews.
+    /// A list of network photos must not fill the disk with large previews, only an open photo saves one.
     #[test]
-    fn passing_by_saves_only_thumbnails() {
+    fn only_an_open_photo_saves_a_large_preview() {
         let dir = std::env::temp_dir().join(format!("blesk-light-{}", std::process::id()));
         let photo = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/Landscape 02.raf");
         let raw = Arc::new(crate::scan::make_item(photo.clone(), 1, 2, 3, 4, true).unwrap());
         let mut jpg = crate::scan::make_item("/x/a.jpg".into(), 5, 6, 7, 8, true).unwrap();
         jpg.twin = Some(raw.clone());
-        let saved = |i: &Item, max_px: u32, whole: bool| {
+        let saved = |i: &Item, max_px: u32, keep: Keep| {
             std::fs::create_dir_all(&dir).unwrap();
-            let d = quick(i, max_px, Some(Cache { dir: &dir, whole }), &|| true).unwrap();
+            let d = quick(i, max_px, Some(Cache { dir: &dir, keep }), &|| true).unwrap();
             assert_eq!(d.px.size[0].max(d.px.size[1]), max_px as usize);
             let all: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
             let bytes: u64 = all.iter().map(|f| f.metadata().unwrap().len()).sum();
@@ -562,12 +572,12 @@ mod tests {
             (all, bytes)
         };
         for i in [&*raw, &jpg] {
-            for px in [THUMB_PX, LARGE_PX] {
-                let (all, bytes) = saved(i, px, false);
-                assert_eq!(all, [thumb_file(&dir, i, THUMB_PX)]);
-                assert!(bytes < 100_000, "{bytes}");
+            for (px, keep, made) in [(THUMB_PX, Keep::Small, THUMB_PX), (LARGE_PX, Keep::Small, THUMB_PX), (THUMB_PX, Keep::Shown, THUMB_PX), (LARGE_PX, Keep::Shown, LARGE_PX)] {
+                let (all, bytes) = saved(i, px, keep);
+                assert_eq!(all, [thumb_file(&dir, i, made)]);
+                assert!(bytes < 300_000, "{bytes}");
             }
-            assert_eq!(saved(i, THUMB_PX, true).0, [stored_file(&dir, &raw, true)]);
+            assert_eq!(saved(i, THUMB_PX, Keep::Whole).0, [stored_file(&dir, &raw, true)]);
         }
     }
 
